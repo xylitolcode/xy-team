@@ -182,7 +182,7 @@ curl -fsSL https://raw.githubusercontent.com/xylitolcode/xy-team/main/scripts/in
 
 ## 3.5 发版与更新检测
 
-产物按平台一套：`x86_64-pc-windows-msvc`、`x86_64-unknown-linux-gnu`、`aarch64-apple-darwin` 自动出，`x86_64-apple-darwin` 由 `release-macos-x64.yml` 单独补（macos-13 runner 排队不稳，不挡主流程）。命名固定 `team-v<版本>-<target>.zip|.tar.gz`，每个包配一个同名 `.sha256`，另加一份 `latest.json` 清单。
+自动出三个包：`x86_64-pc-windows-msvc`、`x86_64-unknown-linux-gnu`、`x86_64-apple-darwin`（macOS 用 `macos-15-intel` runner；`macos-14`/`macos-15` 默认标签会解析成 arm64 配置，免费账号拿不到，报 `The configuration 'macos-14-arm64-us-default' is not supported`）。Apple Silicon 靠 Rosetta 2 跑 x64 包，原生 arm64 等有 arm64 runner 再补一格矩阵。命名固定 `team-v<版本>-<target>.zip|.tar.gz`，每个包配一个同名 `.sha256`，另加一份 `latest.json` 清单。
 
 ```bash
 cargo build --release --locked           # 本机
