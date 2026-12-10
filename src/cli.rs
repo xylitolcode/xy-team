@@ -174,7 +174,7 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum UpdateCmd {
-    /// 只查本机：当前运行哪份、机器上还有几份、本地清单声明的最新版本
+    /// 检查版本：默认只看本机，--online 联远端
     Check {
         /// 额外检查的二进制，可重复
         #[arg(long = "path", value_name = "EXE")]
@@ -182,6 +182,30 @@ pub enum UpdateCmd {
         /// 指定本地 latest.json 清单
         #[arg(long, value_name = "FILE")]
         manifest: Option<PathBuf>,
+        /// 联网查 GitHub Release
+        #[arg(long)]
+        online: bool,
+        /// 覆盖仓库，默认 xylitolcode/xy-team
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+    },
+    /// 下载新版本并替换当前二进制
+    Apply {
+        /// 指定目标版本，默认取最新 release
+        #[arg(long = "to", value_name = "VERSION")]
+        to: Option<String>,
+        /// 用本地 latest.json，不走网络
+        #[arg(long, value_name = "FILE")]
+        manifest: Option<PathBuf>,
+        /// 覆盖仓库
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+        /// 只说会做什么，不动文件
+        #[arg(long)]
+        dry_run: bool,
+        /// 同版本也重装
+        #[arg(long)]
+        force: bool,
     },
 }
 

@@ -626,8 +626,27 @@ fn cmd_gc(cli: &Cli, idempotency_days: i64) -> Result<Report> {
 
 fn cmd_update(cmd: &UpdateCmd) -> Result<Report> {
     match cmd {
-        UpdateCmd::Check { path, manifest } => {
-            let outcome = update::check(path, manifest.as_deref())?;
+        UpdateCmd::Check { path, manifest, online, repo } => {
+            let repo = update::repo_name(repo.as_deref());
+            let opts = update::CheckOpts {
+                extra: path,
+                manifest: manifest.as_deref(),
+                online: *online,
+                repo: &repo,
+            };
+            let outcome = update::check(&opts)?;
+            Ok(Report { text: outcome.text, data: outcome.data })
+        }
+        UpdateCmd::Apply { to, manifest, repo, dry_run, force } => {
+            let repo = update::repo_name(repo.as_deref());
+            let opts = update::ApplyOpts {
+                version: to.as_deref(),
+                manifest: manifest.as_deref(),
+                repo: &repo,
+                dry_run: *dry_run,
+                force: *force,
+            };
+            let outcome = update::apply(&opts)?;
             Ok(Report { text: outcome.text, data: outcome.data })
         }
     }

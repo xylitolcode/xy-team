@@ -190,15 +190,26 @@ pwsh scripts/package.ps1                 # 本机出包：dist/ + 校验和 + la
 git tag v0.1.0 && git push origin v0.1.0 # CI 出四平台产物并挂到 Release
 ```
 
-`team update check` 目前**只查本机**：
+`team update` 有两个动作：`check` 看版本，`apply` 换二进制。
 
 ```bash
-team update check
-team update --manifest dist/latest.json check
+team update check                    # 只看本机（多副本、本地清单）
+team update check --online           # 顺带查远端 Release
 team update check --path /usr/local/bin/team
+
+team update apply                    # 拉最新 release，校验后替换当前二进制
+team update apply --to 0.1.3         # 装指定版本
+team update apply --dry-run          # 只说会做什么
+team update apply --manifest x.json  # 走本地清单，离线用
 ```
 
-它做的事：报当前运行的是哪个文件、本机共有几份 `team`（安装目录、`~/.cargo/bin`、PATH 上逐个找）、各自的版本与相对当前的新旧、以及可执行文件附近有没有 `latest.json` 和它声明的版本。结论只有「已是最新」或「有更新：x → y」。联网查 GitHub 是后面的事，接上来只是把清单来源从文件换成 HTTP，结构不变，因此 `latest.json` 的格式先定死：`version` / `released_at` / `assets[]{target,url,sha256,size}`。
+`check` 报当前运行的是哪个文件、本机共有几份 `team`（安装目录、`~/.cargo/bin`、PATH 逐个找）、各自版本与相对当前的新旧、清单来自哪（本机文件 / 指定文件 / 远端 GitHub）以及本机 target 有没有对应包。
+
+`apply` 的动作固定为四步：下载 → 校验 sha256 → 取出 `team(.exe)` → 替换当前二进制。Windows 上运行中的 exe 不能覆盖但能改名，所以走「旧文件改名 `.old-<时间戳>` → 新文件就位 → 失败回滚」，旧文件下次 `update` 时清掉；类 Unix 直接 rename，正在跑的进程继续用旧 inode。换完立刻跑一次新二进制的 `--version` 自检，跑不起来就报 `UPDATE_FAILED` 并让人回到安装脚本。
+
+`update apply` 只处理**当前运行的那一份**。本机有多份副本时（PATH 里更靠前的、`~/.cargo/bin` 里的），要么用每一份各跑一次，要么统一用安装脚本覆盖。
+
+协议上认死一份清单 `latest.json`：`version` / `released_at` / `assets[]{target,url,sha256,size}`。本地文件、安装目录、远端 Release 读的都是同一套结构，换来源不改解析。
 
 ---
 
@@ -645,13 +656,15 @@ team gc --idempotency-days 7
 ## 8.13 版本与更新
 
 ```bash
-team --version                       # team 0.1.0 (protocol 1)
-team update check                    # 只查本机
-team update check --manifest dist/latest.json
+team --version                        # team 0.1.0 (protocol 1)
+team update check                     # 本机：几份副本、各自版本
+team update check --online            # 加上远端 Release
 team update check --path D:\tools\team\team.exe
+team update apply                     # 下载 + 校验 + 替换当前二进制
+team update apply --to 0.1.3 --dry-run
 ```
 
-`--version` 一行里同时给二进制版本和协议版本，脚本两边都能抓；`update check` 的判定规则见 3.5。
+`--version` 一行里同时给二进制版本和协议版本，脚本两边都能抓；`check` 与 `apply` 的判定规则见 3.5。`apply` 是替换**当前运行的那份**二进制，不碰项目状态库，跟当前目录是哪个项目无关，也不会写事件。
 
 ---
 
