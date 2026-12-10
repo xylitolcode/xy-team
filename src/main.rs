@@ -1,0 +1,1068 @@
+mod agents;
+mod auth;
+mod cli;
+mod config;
+mod db;
+mod decisions;
+mod deps;
+mod error;
+mod events;
+mod identity;
+mod idem;
+mod messages;
+mod project;
+mod snapshot;
+mod tasks;
+mod update;
+mod util;
+mod views;
+mod wait;
+
+use clap::Parser;
+use cli::{Cli, Command, DecisionCmd, EventCmd, Format, MsgCmd, TaskCmd, UpdateCmd};
+use config::PROTOCOL_VERSION;
+use error::{AppError, ErrorCode, Result};
+use rusqlite::{Connection, TransactionBehavior};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use tasks::{Op, Task};
+use util::now_ts;
+
+/// Agent 超过该秒数未交互，查询侧推导为 offline
+const OFFLINE_AFTER_SECS: i64 = 900;
+
+struct Report {
+    text: String,
+    data: Value,
+}
+
+struct ProjectCtx {
+    root: PathBuf,
+    project_id: String,
+    project_name: String,
+}
+
+fn main() {
+    let cli = Cli::parse();
+
+    match run(&cli) {
+        Ok(report) => match cli.format {
+            Format::Json => {
+                let payload = json!({
+                    "ok": true,
+                    "protocol_version": PROTOCOL_VERSION,
+                    "data": report.data,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+            }
+            Format::Text => println!("{}", report.text),
+        },
+        Err(err) => {
+            match cli.format {
+                // stdout 只输出结构化结果，错误一律走 stderr
+                Format::Json => {
+                    let payload = json!({
+                        "ok": false,
+                        "protocol_version": PROTOCOL_VERSION,
+                        "error": {
+                            "code": err.code.as_str(),
+                            "message": err.message,
+                            "details": err.details,
+                            "cause": err.cause,
+                        }
+                    });
+                    eprintln!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+                }
+                Format::Text => {
+                    eprintln!("错误: {}", err.message);
+                    if let Some(cause) = &err.cause {
+                        eprintln!("  原因: {cause}");
+                    }
+                }
+            }
+            std::process::exit(err.code.exit_code());
+        }
+    }
+}
+
+fn run(cli: &Cli) -> Result<Report> {
+    if let (Some(label), Some(request_id)) = (write_label(&cli.command), cli.request_id.as_deref()) {
+        return run_idempotent(cli, label, request_id);
+    }
+    dispatch(cli)
+}
+
+/// 带 --request-id 的写命令走这里：同一 request-id 只真正执行一次
+fn run_idempotent(cli: &Cli, label: &str, request_id: &str) -> Result<Report> {
+    let ctx = project_ctx(cli)?;
+    let db_path = project::db_path(&ctx.root);
+    let actor = {
+        let conn = open_db(&ctx)?;
+        authenticate(&conn, &ctx, cli)?
+    };
+
+    if let Some(cached) = idem::reserve(&db_path, &actor.id, request_id, label)? {
+        let mut data = cached;
+        if let Some(map) = data.as_object_mut() {
+            map.insert("replayed".to_string(), json!(true));
+            map.insert("request_id".to_string(), json!(request_id));
+        }
+        return Ok(Report {
+            text: format!("幂等命中：{label} · request-id {request_id} 已执行过，返回首次结果"),
+            data,
+        });
+    }
+
+    let outcome = dispatch(cli);
+    match &outcome {
+        Ok(report) => idem::complete(&db_path, &actor.id, request_id, &report.data)?,
+        // 失败不占用 request-id，允许原样重试
+        Err(_) => idem::abandon(&db_path, &actor.id, request_id)?,
+    }
+    outcome
+}
+
+/// 只有写命令参与幂等；查询命令带 --request-id 也不会被拦
+fn write_label(cmd: &Command) -> Option<&'static str> {
+    match cmd {
+        Command::Join { .. } => Some("join"),
+        Command::Claim { .. } => Some("claim"),
+        Command::Task { cmd } => Some(match cmd {
+            TaskCmd::Create { .. } => "task.create",
+            TaskCmd::Claim { .. } => "task.claim",
+            TaskCmd::Assign { .. } => "task.assign",
+            TaskCmd::Start { .. } => "task.start",
+            TaskCmd::Block { .. } => "task.block",
+            TaskCmd::Submit { .. } => "task.submit",
+            TaskCmd::Review { .. } => "task.review",
+            TaskCmd::Reject { .. } => "task.reject",
+            TaskCmd::Complete { .. } => "task.complete",
+            TaskCmd::Cancel { .. } => "task.cancel",
+            TaskCmd::Release { .. } => "task.release",
+            TaskCmd::Depend { .. } => "task.depend",
+            TaskCmd::Undepend { .. } => "task.undepend",
+            TaskCmd::List { .. } | TaskCmd::Available | TaskCmd::Deps { .. } => return None,
+        }),
+        Command::Msg { cmd } => match cmd {
+            MsgCmd::Send { .. } => Some("msg.send"),
+            MsgCmd::Reply { .. } => Some("msg.reply"),
+            MsgCmd::Ack { .. } => Some("msg.ack"),
+            MsgCmd::Resolve { .. } => Some("msg.resolve"),
+            MsgCmd::List { .. } => None,
+        },
+        Command::Decision { cmd } => match cmd {
+            DecisionCmd::Propose { .. } => Some("decision.propose"),
+            DecisionCmd::Accept { .. } => Some("decision.accept"),
+            DecisionCmd::Reject { .. } => Some("decision.reject"),
+            DecisionCmd::List { .. } | DecisionCmd::Export { .. } => None,
+        },
+        Command::Import { .. } => Some("import"),
+        _ => None,
+    }
+}
+
+fn dispatch(cli: &Cli) -> Result<Report> {
+    match &cli.command {
+        Command::Init { name, path } => cmd_init(name.as_deref(), path.as_deref()),
+        Command::Join { name, role, capabilities, rotate } => {
+            cmd_join(cli, name, role.as_deref(), capabilities.as_deref(), *rotate)
+        }
+        Command::Claim { role } => cmd_claim(cli, role),
+        Command::Whoami => cmd_whoami(cli),
+        Command::Agents => cmd_agents(cli),
+        Command::Schema => cmd_schema(cli),
+        Command::Task { cmd } => cmd_task(cli, cmd),
+        Command::Msg { cmd } => cmd_msg(cli, cmd),
+        Command::Event { cmd } => cmd_event(cli, cmd),
+        Command::Inbox => cmd_inbox(cli),
+        Command::Export { out, compact } => cmd_export(cli, out.as_deref(), *compact),
+        Command::Import { input, mode, force } => cmd_import(cli, input, mode, *force),
+        Command::Next => cmd_next(cli),
+        Command::Context { task, budget } => cmd_context(cli, task.as_deref(), *budget),
+        Command::Decision { cmd } => cmd_decision(cli, cmd),
+        Command::Gc { idempotency_days } => cmd_gc(cli, *idempotency_days),
+        Command::Update { cmd } => cmd_update(cmd),
+        Command::Wait { timeout, interval, from, task, event_type, from_cursor } => cmd_wait(
+            cli,
+            timeout,
+            interval,
+            from.as_deref(),
+            task.as_deref(),
+            event_type.as_deref(),
+            *from_cursor,
+        ),
+    }
+}
+
+fn project_ctx(cli: &Cli) -> Result<ProjectCtx> {
+    let root = project::resolve_root(cli.project.as_deref())?;
+    let config = project::load_config(&root)?;
+    Ok(ProjectCtx {
+        root,
+        project_id: config.project.id,
+        project_name: config.project.name,
+    })
+}
+
+fn open_db(ctx: &ProjectCtx) -> Result<Connection> {
+    db::open(&project::db_path(&ctx.root))
+}
+
+fn authenticate(conn: &Connection, ctx: &ProjectCtx, cli: &Cli) -> Result<agents::Agent> {
+    auth::authenticate(conn, &ctx.project_id, cli.agent.as_deref())
+}
+
+// ---------------------------------------------------------------- init
+
+fn cmd_init(name: Option<&str>, path: Option<&std::path::Path>) -> Result<Report> {
+    let root: PathBuf = match path {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_dir()?,
+    };
+
+    let outcome = project::init(&root, name)?;
+
+    let mut text = String::new();
+    text.push_str(&format!("项目: {} ({})\n", outcome.name, outcome.project_id));
+    text.push_str(&format!("根目录: {}\n", outcome.root.display()));
+    text.push_str(&format!("schema 版本: v{}", outcome.schema_version));
+    if !outcome.applied_migrations.is_empty() {
+        let applied: Vec<String> =
+            outcome.applied_migrations.iter().map(|v| format!("v{v}")).collect();
+        text.push_str(&format!("（本次应用 {}）", applied.join(", ")));
+    }
+    text.push('\n');
+    if !outcome.created.is_empty() {
+        text.push_str(&format!("新建: {}\n", outcome.created.join(", ")));
+    }
+    if !outcome.skipped.is_empty() {
+        text.push_str(&format!("已存在: {}\n", outcome.skipped.join(", ")));
+    }
+    text.push_str("下一步: team join --name <agent-name>");
+
+    let data = json!({
+        "project": {
+            "id": outcome.project_id,
+            "name": outcome.name,
+            "root": outcome.root.to_string_lossy(),
+        },
+        "schema_version": outcome.schema_version,
+        "applied_migrations": outcome.applied_migrations,
+        "created": outcome.created,
+        "skipped": outcome.skipped,
+    });
+
+    Ok(Report { text, data })
+}
+
+// ---------------------------------------------------------------- identity
+
+fn cmd_join(
+    cli: &Cli,
+    name: &str,
+    role: Option<&str>,
+    capabilities: Option<&str>,
+    rotate: bool,
+) -> Result<Report> {
+    identity::validate_name(name)?;
+    let ctx = project_ctx(cli)?;
+    let mut conn = open_db(&ctx)?;
+
+    let caps: Vec<String> = capabilities
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    let (agent, action) = match agents::find_by_name(&tx, name)? {
+        Some(existing) => {
+            let stored_hash: String = tx.query_row(
+                "SELECT token_hash FROM agents WHERE id = ?1",
+                rusqlite::params![existing.id],
+                |r| r.get(0),
+            )?;
+
+            if rotate || !identity::has_token(&ctx.project_id, name) {
+                let token = identity::new_token();
+                identity::write_token(&ctx.project_id, name, &token)?;
+                agents::set_token_hash(&tx, &existing.id, &identity::hash_token(&token))?;
+                (existing, "凭证已重新签发")
+            } else {
+                // 已有凭证：必须与库内 hash 对得上，否则视为串了身份
+                let token = identity::read_token(&ctx.project_id, name)?;
+                if identity::hash_token(&token) != stored_hash {
+                    return Err(AppError::new(
+                        ErrorCode::AuthFailed,
+                        format!("本机 {name} 的凭证与项目记录不一致，如确需换发请加 --rotate"),
+                    ));
+                }
+                (existing, "已存在，复用原凭证")
+            }
+        }
+        None => {
+            let token = identity::new_token();
+            let agent = agents::create(&tx, name, role, &caps, &identity::hash_token(&token))?;
+            identity::write_token(&ctx.project_id, name, &token)?;
+            (agent, "已注册并颁发凭证")
+        }
+    };
+
+    identity::set_default_agent(&ctx.project_id, name)?;
+
+    if action.starts_with("已注册") {
+        events::append(
+            &tx,
+            "AGENT_JOINED",
+            &agent.id,
+            "agent",
+            &agent.id,
+            json!({"name": agent.name, "role": agent.role}),
+        )?;
+    }
+    tx.commit()?;
+
+    let token_file = identity::token_path(&ctx.project_id, name)?;
+    let text = format!(
+        "Agent: {} ({})\n状态: {}\n角色: {}\n凭证: {}\n{}",
+        agent.name,
+        agent.id,
+        agent.status,
+        agent.role.clone().unwrap_or_else(|| "-".to_string()),
+        token_file.display(),
+        action
+    );
+
+    let data = json!({
+        "agent": agent,
+        "credential_path": token_file.to_string_lossy(),
+        "action": action,
+    });
+
+    Ok(Report { text, data })
+}
+
+fn cmd_claim(cli: &Cli, role: &str) -> Result<Report> {
+    let ctx = project_ctx(cli)?;
+    let mut conn = open_db(&ctx)?;
+    let actor = authenticate(&conn, &ctx, cli)?;
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    agents::set_role(&tx, &actor.id, role)?;
+    events::append(
+        &tx,
+        "AGENT_ROLE_CLAIMED",
+        &actor.id,
+        "agent",
+        &actor.id,
+        json!({"role": role}),
+    )?;
+    tx.commit()?;
+
+    let text = format!("{} 现在担任角色: {role}", actor.name);
+    let data = json!({"agent_id": actor.id, "name": actor.name, "role": role});
+    Ok(Report { text, data })
+}
+
+fn cmd_whoami(cli: &Cli) -> Result<Report> {
+    let ctx = project_ctx(cli)?;
+    let conn = open_db(&ctx)?;
+    let actor = authenticate(&conn, &ctx, cli)?;
+
+    let text = format!(
+        "项目: {}\n项目 ID: {}\nAgent: {} ({})\n角色: {}\n状态: {}",
+        ctx.project_name,
+        ctx.project_id,
+        actor.name,
+        actor.id,
+        actor.role.clone().unwrap_or_else(|| "-".to_string()),
+        actor.status
+    );
+
+    let data = json!({
+        "project": {"id": ctx.project_id, "name": ctx.project_name, "root": ctx.root.to_string_lossy()},
+        "agent": actor,
+    });
+
+    Ok(Report { text, data })
+}
+
+fn cmd_agents(cli: &Cli) -> Result<Report> {
+    let ctx = project_ctx(cli)?;
+    let conn = open_db(&ctx)?;
+    let list = agents::list(&conn)?;
+    let now = now_ts();
+
+    let mut text = String::new();
+    for agent in &list {
+        let derived = if now - agent.last_seen_at > OFFLINE_AFTER_SECS {
+            "offline"
+        } else {
+            agent.status.as_str()
+        };
+        text.push_str(&format!(
+            "{:<20} {:<12} {:<10} last_seen {}\n",
+            agent.name,
+            agent.role.clone().unwrap_or_else(|| "-".to_string()),
+            derived,
+            agent.last_seen_at
+        ));
+    }
+    if list.is_empty() {
+        text.push_str("暂无 Agent，先执行 team join --name <name>");
+    }
+
+    let data = json!({
+        "agents": list.iter().map(|a| {
+            let derived = if now - a.last_seen_at > OFFLINE_AFTER_SECS { "offline" } else { a.status.as_str() };
+            json!({
+                "id": a.id, "name": a.name, "role": a.role,
+                "status": derived, "last_seen_at": a.last_seen_at,
+            })
+        }).collect::<Vec<_>>(),
+    });
+
+    Ok(Report { text: text.trim_end().to_string(), data })
+}
+
+// ---------------------------------------------------------------- schema
+
+fn cmd_schema(cli: &Cli) -> Result<Report> {
+    let root = project::resolve_root(cli.project.as_deref())?;
+    let conn = db::open_readonly(&project::db_path(&root))?;
+
+    let version = db::migrate::current_version(&conn)?;
+    let tables = db::table_names(&conn)?;
+    let triggers = db::trigger_names(&conn)?;
+
+    let mut rows = Vec::new();
+    for table in &tables {
+        let count = db::row_count(&conn, table)?;
+        rows.push((table.clone(), count));
+    }
+
+    let mut text = format!("schema 版本: v{version}\n表 ({})：\n", rows.len());
+    for (name, count) in &rows {
+        text.push_str(&format!("  {name:<22} {count:>6} 行\n"));
+    }
+    if !triggers.is_empty() {
+        text.push_str(&format!("触发器: {}", triggers.join(", ")));
+    }
+
+    let data = json!({
+        "schema_version": version,
+        "tables": rows
+            .iter()
+            .map(|(name, count)| json!({"name": name, "rows": count}))
+            .collect::<Vec<_>>(),
+        "triggers": triggers,
+    });
+
+    Ok(Report { text: text.trim_end().to_string(), data })
+}
+
+// ---------------------------------------------------------------- tasks
+
+fn cmd_task(cli: &Cli, cmd: &TaskCmd) -> Result<Report> {
+    let ctx = project_ctx(cli)?;
+    let mut conn = open_db(&ctx)?;
+    let actor = authenticate(&conn, &ctx, cli)?;
+
+    match cmd {
+        TaskCmd::Create { title, role, priority, description, acceptance } => {
+            let task = tasks::create(
+                &mut conn,
+                &actor,
+                title,
+                role.as_deref(),
+                priority,
+                description,
+                acceptance,
+            )?;
+            Ok(single_task_report(format!("已创建 {}", task.code), &task))
+        }
+        TaskCmd::List { status, mine, role } => {
+            let assignee = if *mine { Some(actor.name.as_str()) } else { None };
+            let items = tasks::list(&conn, status.as_deref(), assignee, role.as_deref())?;
+            Ok(task_list_report(&items))
+        }
+        TaskCmd::Available => {
+            let mut items = Vec::new();
+            for task in tasks::available_for(&conn, &actor)? {
+                // hard 依赖没做完，先不算"可认领"，免得认领了干等
+                if deps::unsatisfied_hard(&conn, &task.id)? == 0 {
+                    items.push(task);
+                }
+            }
+            Ok(task_list_report(&items))
+        }
+        TaskCmd::Claim { task } => {
+            let t = tasks::apply(&mut conn, &actor, task, Op::Claim, None)?;
+            Ok(single_task_report(format!("{} 已认领 {}", actor.name, t.code), &t))
+        }
+        TaskCmd::Assign { task, to } => {
+            let t = tasks::assign(&mut conn, &actor, task, to)?;
+            Ok(single_task_report(format!("{} 已指派给 {}", t.code, to), &t))
+        }
+        TaskCmd::Start { task } => {
+            let t = tasks::apply(&mut conn, &actor, task, Op::Start, None)?;
+            Ok(single_task_report(format!("{} 开始执行 {}", actor.name, t.code), &t))
+        }
+        TaskCmd::Block { task, reason } => {
+            let t = tasks::apply(&mut conn, &actor, task, Op::Block, Some(reason))?;
+            Ok(single_task_report(format!("{} 已阻塞 {}", t.code, t.title), &t))
+        }
+        TaskCmd::Submit { task } => {
+            let t = tasks::apply(&mut conn, &actor, task, Op::Submit, None)?;
+            Ok(single_task_report(format!("{} 已提交 {}", actor.name, t.code), &t))
+        }
+        TaskCmd::Review { task } => {
+            let t = tasks::apply(&mut conn, &actor, task, Op::Review, None)?;
+            Ok(single_task_report(format!("{} 进入审核", t.code), &t))
+        }
+        TaskCmd::Reject { task, reason } => {
+            let t = tasks::apply(&mut conn, &actor, task, Op::Reject, Some(reason))?;
+            Ok(single_task_report(format!("{} 被打回", t.code), &t))
+        }
+        TaskCmd::Complete { task } => {
+            let t = tasks::apply(&mut conn, &actor, task, Op::Complete, None)?;
+            Ok(single_task_report(format!("{} 已完成", t.code), &t))
+        }
+        TaskCmd::Cancel { task } => {
+            let t = tasks::apply(&mut conn, &actor, task, Op::Cancel, None)?;
+            Ok(single_task_report(format!("{} 已取消", t.code), &t))
+        }
+        TaskCmd::Release { task } => {
+            let t = tasks::apply(&mut conn, &actor, task, Op::Release, None)?;
+            Ok(single_task_report(format!("{} 已释放回待认领", t.code), &t))
+        }
+        TaskCmd::Depend { task, depends_on, dep_type } => {
+            let dep = deps::depend(&mut conn, &actor, task, depends_on, dep_type)?;
+            let text = format!(
+                "{} 依赖 {}（{}）· 上游状态 {}",
+                dep.task_code, dep.depends_on_code, dep.dependency_type, dep.depends_on_status
+            );
+            Ok(Report { text, data: json!({ "dependency": dep }) })
+        }
+        TaskCmd::Undepend { task, depends_on } => {
+            let text = deps::undepend(&mut conn, &actor, task, depends_on)?;
+            Ok(Report { text: text.clone(), data: json!({ "result": text }) })
+        }
+        TaskCmd::Deps { task } => {
+            let t = tasks::get(&conn, task)?;
+            let items = deps::of_task(&conn, &t.id)?;
+            if items.is_empty() {
+                return Ok(Report {
+                    text: format!("{} 没有依赖", t.code),
+                    data: json!({ "dependencies": [] }),
+                });
+            }
+            let text = items
+                .iter()
+                .map(|d| {
+                    format!(
+                        "{} ← {:<9} [{:<9}] {} ({})",
+                        t.code, d.depends_on_code, d.dependency_type, d.depends_on_title, d.depends_on_status
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            Ok(Report { text, data: json!({ "dependencies": items }) })
+        }
+    }
+}
+
+fn task_line(task: &Task) -> String {
+    let role = task.role.clone().unwrap_or_else(|| "-".to_string());
+    let assignee = task.assignee_name.clone().unwrap_or_else(|| "-".to_string());
+    let reason = match (task.status.as_str(), task.block_reason.as_ref()) {
+        ("blocked", Some(r)) => format!("  // {r}"),
+        _ => String::new(),
+    };
+    format!(
+        "{:<9} {:<12} {:<6} {:<10} {:<14} {}{}",
+        task.code, task.status, task.priority, role, assignee, task.title, reason
+    )
+}
+
+fn single_task_report(lead: String, task: &Task) -> Report {
+    Report {
+        text: format!("{lead}\n{}", task_line(task)),
+        data: json!({ "task": task }),
+    }
+}
+
+fn task_list_report(items: &[Task]) -> Report {
+    if items.is_empty() {
+        return Report { text: "（无匹配任务）".to_string(), data: json!({ "tasks": [] }) };
+    }
+    let text = items.iter().map(task_line).collect::<Vec<_>>().join("\n");
+    Report { text, data: json!({ "tasks": items }) }
+}
+
+// ---------------------------------------------------------------- gc
+
+fn cmd_gc(cli: &Cli, idempotency_days: i64) -> Result<Report> {
+    let ctx = project_ctx(cli)?;
+    let conn = open_db(&ctx)?;
+    let actor = authenticate(&conn, &ctx, cli)?;
+    let _ = &actor;
+
+    let removed = idem::purge(&conn, idempotency_days * 86_400)?;
+    let left: i64 =
+        conn.query_row("SELECT COUNT(*) FROM idempotency", [], |r| r.get(0))?;
+
+    Ok(Report {
+        text: format!("清掉 {removed} 条超过 {idempotency_days} 天的幂等键，剩余 {left} 条"),
+        data: json!({"removed": removed, "remaining": left}),
+    })
+}
+
+// ---------------------------------------------------------------- update
+
+fn cmd_update(cmd: &UpdateCmd) -> Result<Report> {
+    match cmd {
+        UpdateCmd::Check { path, manifest } => {
+            let outcome = update::check(path, manifest.as_deref())?;
+            Ok(Report { text: outcome.text, data: outcome.data })
+        }
+    }
+}
+
+// ---------------------------------------------------------------- export / import
+
+fn cmd_export(cli: &Cli, out: Option<&std::path::Path>, compact: bool) -> Result<Report> {
+    let root = project::resolve_root(cli.project.as_deref())?;
+    let conn = db::open_readonly(&project::db_path(&root))?;
+    let version = db::migrate::current_version(&conn)?;
+    let snapshot = snapshot::export(&conn, version)?;
+
+    let body = if compact {
+        serde_json::to_string(&snapshot).unwrap_or_default()
+    } else {
+        serde_json::to_string_pretty(&snapshot).unwrap_or_default()
+    };
+
+    let counts = snapshot.get("counts").cloned().unwrap_or(Value::Null);
+    let mut text = format!("schema v{version} · 快照 {} 字节\n", body.len());
+    if let Some(map) = counts.as_object() {
+        let parts: Vec<String> = map
+            .iter()
+            .filter(|(_, v)| v.as_u64().unwrap_or(0) > 0)
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        text.push_str(&parts.join(" "));
+        text.push('\n');
+    }
+
+    match out {
+        Some(path) => {
+            std::fs::write(path, &body)?;
+            text.push_str(&format!("已写入 {}", path.display()));
+            Ok(Report { text, data: json!({"file": path.to_string_lossy(), "counts": counts}) })
+        }
+        None => Ok(Report { text: body, data: snapshot }),
+    }
+}
+
+fn cmd_import(cli: &Cli, input: &std::path::Path, mode: &str, force: bool) -> Result<Report> {
+    if mode != "replace" {
+        return Err(AppError::new(
+            ErrorCode::Usage,
+            format!("--mode 目前只支持 replace，收到 {mode}"),
+        ));
+    }
+
+    let root = project::resolve_root(cli.project.as_deref())?;
+    let config = project::load_config(&root)?;
+
+    let raw = std::fs::read_to_string(input)?;
+    let snapshot: Value = serde_json::from_str(&raw).map_err(|e| {
+        AppError::new(ErrorCode::SnapshotInvalid, format!("快照不是合法 JSON: {e}"))
+    })?;
+
+    let mut conn = db::open(&project::db_path(&root))?;
+    let report = snapshot::import(
+        &mut conn,
+        &snapshot,
+        force,
+        (
+            &config.project.id,
+            &config.project.name,
+            &root.to_string_lossy(),
+        ),
+    )?;
+
+    let rows: Vec<String> = report
+        .tables
+        .iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(name, n)| format!("{name}={n}"))
+        .collect();
+
+    let mut text = format!(
+        "已从 {} 导入 · 清掉 {} 行旧数据\n",
+        input.display(),
+        report.cleared
+    );
+    text.push_str(&rows.join(" "));
+    text.push('\n');
+    text.push_str("项目标识已对齐本机配置；异机导入后凭证仍在原机器上，需要 join --rotate 重新签发。");
+
+    Ok(Report {
+        text,
+        data: json!({
+            "cleared": report.cleared,
+            "tables": report.tables.iter().map(|(n, c)| json!({"table": n, "rows": c})).collect::<Vec<_>>(),
+            "project_aligned": report.project_kept,
+        }),
+    })
+}
+
+// ---------------------------------------------------------------- inbox / next / context
+
+fn cmd_inbox(cli: &Cli) -> Result<Report> {
+    let ctx = project_ctx(cli)?;
+    let conn = open_db(&ctx)?;
+    let actor = authenticate(&conn, &ctx, cli)?;
+    let boxed = views::inbox(&conn, &actor)?;
+
+    let mut text = format!("收件箱 · {}\n", actor.name);
+    text.push_str(&format!("\n未读消息 {}\n", boxed.pending_messages.len()));
+    for msg in &boxed.pending_messages {
+        text.push_str(&format!(
+            "  {} · {} · {}\n",
+            msg.code,
+            msg.from_name.clone().unwrap_or_default(),
+            msg.subject
+        ));
+    }
+    if boxed.pending_messages.is_empty() {
+        text.push_str("  （无）\n");
+    }
+
+    text.push_str(&format!("\n任务 {}\n", boxed.current_tasks.len()));
+    for task in &boxed.current_tasks {
+        text.push_str(&format!("  {}\n", task_line(task)));
+    }
+    if boxed.current_tasks.is_empty() {
+        text.push_str("  （无）\n");
+    }
+
+    if !boxed.blocked.is_empty() {
+        text.push_str("\n阻塞中\n");
+        for task in &boxed.blocked {
+            text.push_str(&format!(
+                "  {} · {}\n",
+                task.code,
+                task.block_reason.clone().unwrap_or_else(|| "未写明原因".into())
+            ));
+        }
+    }
+
+    text.push_str(&format!("\n新事件 {}\n", boxed.notifications.len()));
+    for notice in &boxed.notifications {
+        text.push_str(&format!("  {}\n", notice.summary));
+    }
+    if boxed.notifications.is_empty() {
+        text.push_str("  （无）\n");
+    }
+
+    Ok(Report {
+        text: text.trim_end().to_string(),
+        data: json!({
+            "tasks": boxed.current_tasks,
+            "messages": boxed.pending_messages,
+            "blocked": boxed.blocked,
+            "notifications": boxed.notifications,
+            "recent_events": boxed.recent_events,
+        }),
+    })
+}
+
+fn cmd_next(cli: &Cli) -> Result<Report> {
+    let ctx = project_ctx(cli)?;
+    let conn = open_db(&ctx)?;
+    let actor = authenticate(&conn, &ctx, cli)?;
+    let items = views::next_steps(&conn, &actor)?;
+
+    if items.is_empty() {
+        return Ok(Report {
+            text: "现在没有非做不可的事。想主动找活，team task available。".to_string(),
+            data: json!({ "suggestions": [] }),
+        });
+    }
+
+    let text = items
+        .iter()
+        .enumerate()
+        .map(|(i, s)| format!("{}. {} — {}", i + 1, s.label, s.detail))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    Ok(Report { text, data: json!({ "suggestions": items }) })
+}
+
+fn cmd_context(cli: &Cli, task: Option<&str>, budget: Option<usize>) -> Result<Report> {
+    let ctx = project_ctx(cli)?;
+    let conn = open_db(&ctx)?;
+    let actor = authenticate(&conn, &ctx, cli)?;
+    let (text, budget_report) = views::context(&conn, &ctx.root, &actor, task, budget)?;
+
+    let mut out = text.clone();
+    if let Some(limit) = budget_report.limit {
+        out.push_str(&format!(
+            "\n> budget: {}/{} · truncated: {}\n",
+            budget_report.used, limit, budget_report.truncated
+        ));
+    }
+
+    Ok(Report { text: out.trim_end().to_string(), data: json!({ "context": text, "budget": budget_report }) })
+}
+
+// ---------------------------------------------------------------- decisions
+
+fn decision_line(d: &decisions::Decision) -> String {
+    format!(
+        "{:<9} {:<11} v{:<3} {:<8} {}",
+        d.code.clone().unwrap_or_default(),
+        d.status,
+        d.version,
+        d.scope,
+        d.title
+    )
+}
+
+fn cmd_decision(cli: &Cli, cmd: &DecisionCmd) -> Result<Report> {
+    let ctx = project_ctx(cli)?;
+    let mut conn = open_db(&ctx)?;
+    let actor = authenticate(&conn, &ctx, cli)?;
+
+    match cmd {
+        DecisionCmd::Propose { title, scope, body, supersedes } => {
+            let d = decisions::propose(
+                &mut conn,
+                &actor,
+                title,
+                scope,
+                body,
+                supersedes.as_deref(),
+            )?;
+            Ok(Report {
+                text: format!("已提出\n{}", decision_line(&d)),
+                data: json!({ "decision": d }),
+            })
+        }
+        DecisionCmd::Accept { decision } => {
+            let d = decisions::accept(&mut conn, &actor, decision)?;
+            Ok(Report {
+                text: format!("已定案\n{}", decision_line(&d)),
+                data: json!({ "decision": d }),
+            })
+        }
+        DecisionCmd::Reject { decision } => {
+            let d = decisions::reject(&mut conn, &actor, decision)?;
+            Ok(Report {
+                text: format!("已否决\n{}", decision_line(&d)),
+                data: json!({ "decision": d }),
+            })
+        }
+        DecisionCmd::List { status, scope } => {
+            let items = decisions::list(&conn, status.as_deref(), scope.as_deref())?;
+            if items.is_empty() {
+                return Ok(Report { text: "（没有决策）".into(), data: json!({ "decisions": [] }) });
+            }
+            let text = items.iter().map(decision_line).collect::<Vec<_>>().join("\n");
+            Ok(Report { text, data: json!({ "decisions": items }) })
+        }
+        DecisionCmd::Export { status } => {
+            let items = decisions::list(&conn, status.as_deref(), None)?;
+            let text = decisions::to_markdown(&items);
+            Ok(Report { text, data: json!({ "decisions": items }) })
+        }
+    }
+}
+
+// ---------------------------------------------------------------- messages
+
+fn read_body(body: Option<&str>) -> Result<String> {
+    match body {
+        Some(text) if !text.trim().is_empty() => Ok(text.trim().to_string()),
+        Some(_) => Err(AppError::new(ErrorCode::Usage, "消息正文不能为空")),
+        None => {
+            use std::io::Read;
+            let mut buf = String::new();
+            std::io::stdin().read_to_string(&mut buf)?;
+            if buf.trim().is_empty() {
+                return Err(AppError::new(
+                    ErrorCode::Usage,
+                    "正文为空：用 --body \"...\" 或通过 stdin 传入",
+                ));
+            }
+            Ok(buf.trim().to_string())
+        }
+    }
+}
+
+fn message_line(msg: &messages::Message) -> String {
+    let from = msg.from_name.clone().unwrap_or_else(|| msg.from_agent.clone());
+    let to = msg.to_name.clone().unwrap_or_else(|| msg.to_agent.clone());
+    let task = msg.task_code.clone().unwrap_or_else(|| "-".to_string());
+    format!(
+        "{:<8} {:<12} {} → {:<14} [{:<6}] {:<10} {}",
+        msg.code, msg.msg_type, from, to, msg.status, task, msg.subject
+    )
+}
+
+fn message_report(lead: String, msg: &messages::Message) -> Report {
+    let mut text = format!("{lead}\n{}", message_line(msg));
+    if !msg.body.is_empty() {
+        text.push_str(&format!("\n  {}", msg.body.replace('\n', "\n  ")));
+    }
+    Report { text, data: json!({ "message": msg }) }
+}
+
+fn cmd_msg(cli: &Cli, cmd: &MsgCmd) -> Result<Report> {
+    let ctx = project_ctx(cli)?;
+    let mut conn = open_db(&ctx)?;
+    let actor = authenticate(&conn, &ctx, cli)?;
+
+    match cmd {
+        MsgCmd::Send { to, msg_type, task, subject, body } => {
+            let body = read_body(body.as_deref())?;
+            let msg = messages::send(
+                &mut conn,
+                &actor,
+                to,
+                msg_type,
+                task.as_deref(),
+                subject,
+                &body,
+            )?;
+            Ok(message_report(format!("已发送 {}", msg.code), &msg))
+        }
+        MsgCmd::List { unread, task } => {
+            let items = messages::list(&conn, &actor, *unread, task.as_deref())?;
+            if items.is_empty() {
+                let hint = if *unread { "（没有未读消息）" } else { "（没有消息）" };
+                return Ok(Report { text: hint.to_string(), data: json!({ "messages": [] }) });
+            }
+            let text = items.iter().map(message_line).collect::<Vec<_>>().join("\n");
+            Ok(Report { text, data: json!({ "messages": items }) })
+        }
+        MsgCmd::Reply { msg, body } => {
+            let body = read_body(body.as_deref())?;
+            let reply = messages::reply(&mut conn, &actor, msg, &body)?;
+            Ok(message_report(format!("已回复 {}", msg), &reply))
+        }
+        MsgCmd::Ack { msg } => {
+            let updated = messages::ack(&mut conn, &actor, msg)?;
+            Ok(message_report(format!("已确认收到 {}", updated.code), &updated))
+        }
+        MsgCmd::Resolve { msg } => {
+            let updated = messages::resolve(&mut conn, &actor, msg)?;
+            Ok(message_report(format!("已标记解决 {}", updated.code), &updated))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- events / wait
+
+fn parse_duration(raw: &str) -> Result<std::time::Duration> {
+    let trimmed = raw.trim();
+    let (value, unit) = match trimmed.find(|c: char| !c.is_ascii_digit() && c != '.') {
+        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
+        None => (trimmed, "s"),
+    };
+    let number: f64 = value
+        .parse()
+        .map_err(|_| AppError::new(ErrorCode::Usage, format!("无法解析时长: {raw}")))?;
+    let secs = match unit {
+        "" | "s" => number,
+        "ms" => number / 1000.0,
+        "m" => number * 60.0,
+        "h" => number * 3600.0,
+        _ => return Err(AppError::new(ErrorCode::Usage, format!("不支持的时长单位: {unit}"))),
+    };
+    Ok(std::time::Duration::from_secs_f64(secs.max(0.0)))
+}
+
+fn cmd_event(cli: &Cli, cmd: &EventCmd) -> Result<Report> {
+    let ctx = project_ctx(cli)?;
+    let conn = open_db(&ctx)?;
+    let actor = authenticate(&conn, &ctx, cli)?;
+    let cursor = wait::read_cursor(&conn, &actor.id)?;
+
+    match cmd {
+        EventCmd::List { since, event_type, limit } => {
+            let items = wait::list(&conn, Some(*since), event_type.as_deref(), *limit)?;
+            if items.is_empty() {
+                return Ok(Report {
+                    text: format!("（#{since} 之后没有事件）"),
+                    data: json!({"events": [], "cursor": cursor}),
+                });
+            }
+            let text = items.iter().map(wait::event_line).collect::<Vec<_>>().join("\n");
+            Ok(Report {
+                text: format!("{text}\n\n我的游标: #{cursor}"),
+                data: json!({"events": items, "cursor": cursor}),
+            })
+        }
+    }
+}
+
+fn cmd_wait(
+    cli: &Cli,
+    timeout: &str,
+    interval: &str,
+    from: Option<&str>,
+    task: Option<&str>,
+    event_type: Option<&str>,
+    from_cursor: Option<i64>,
+) -> Result<Report> {
+    let ctx = project_ctx(cli)?;
+    let conn = open_db(&ctx)?;
+    let actor = authenticate(&conn, &ctx, cli)?;
+
+    let timeout = parse_duration(timeout)?;
+    let interval = parse_duration(interval)?;
+
+    let filter = wait::Filter {
+        from: from.map(|s| s.to_string()),
+        task_id: match task {
+            Some(reference) => Some(tasks::get(&conn, reference)?.id),
+            None => None,
+        },
+        event_type: event_type.map(|s| s.to_string()),
+    };
+
+    let cursor = match from_cursor {
+        Some(value) => value,
+        None => wait::read_cursor(&conn, &actor.id)?,
+    };
+    drop(conn);
+
+    let outcome = wait::wait(
+        &project::db_path(&ctx.root),
+        &actor.id,
+        cursor,
+        &filter,
+        timeout,
+        interval,
+    )?;
+
+    let text = format!(
+        "{}\n游标推进: {} → {}",
+        wait::event_line(&outcome.event),
+        cursor,
+        outcome.cursor
+    );
+    Ok(Report {
+        text,
+        data: json!({"event": outcome.event, "previous_cursor": cursor, "cursor": outcome.cursor}),
+    })
+}

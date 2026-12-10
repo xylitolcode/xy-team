@@ -1,0 +1,13 @@
+target/
+dist/
+
+# 协作状态库是本机的，不入库
+.agent-team/state/
+.agent-team/runtime/
+.agent-team/locks/
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+.DS_Store

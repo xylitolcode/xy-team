@@ -1,0 +1,346 @@
+use clap::{Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Format {
+    Text,
+    Json,
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "team",
+    version = crate::config::VERSION_BANNER,
+    about = "面向多个 AI Agent 的本地项目级协作 CLI",
+    long_about = None,
+    propagate_version = true,
+)]
+pub struct Cli {
+    /// 输出格式
+    #[arg(long, global = true, value_enum, default_value_t = Format::Text)]
+    pub format: Format,
+
+    /// 选择身份凭证（只决定读哪份凭证，身份以 token 校验为准）
+    #[arg(long, global = true, value_name = "NAME")]
+    pub agent: Option<String>,
+
+    /// 写命令的幂等键
+    #[arg(long, global = true, value_name = "ID")]
+    pub request_id: Option<String>,
+
+    /// 指定项目根目录，默认向上查找 .agent-team
+    #[arg(long, global = true, value_name = "PATH")]
+    pub project: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// 初始化项目协作空间（幂等，不覆盖已有数据）
+    Init {
+        /// 项目名称，默认取目录名
+        #[arg(long)]
+        name: Option<String>,
+        /// 在指定目录初始化，默认当前目录
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
+    },
+
+    /// 注册 Agent 并颁发本机凭证
+    Join {
+        #[arg(long)]
+        name: String,
+        /// 初始角色
+        #[arg(long)]
+        role: Option<String>,
+        /// 逗号分隔的能力标签
+        #[arg(long)]
+        capabilities: Option<String>,
+        /// 重新签发凭证（旧凭证立即失效）
+        #[arg(long)]
+        rotate: bool,
+    },
+
+    /// 认领角色
+    Claim { role: String },
+
+    /// 查看当前项目与身份
+    Whoami,
+
+    /// 列出项目内 Agent
+    Agents,
+
+    /// 列出已建表结构与 schema 版本
+    Schema,
+
+    /// 任务相关操作
+    Task {
+        #[command(subcommand)]
+        cmd: TaskCmd,
+    },
+
+    /// 消息相关操作
+    Msg {
+        #[command(subcommand)]
+        cmd: MsgCmd,
+    },
+
+    /// 事件相关操作
+    Event {
+        #[command(subcommand)]
+        cmd: EventCmd,
+    },
+
+    /// 导出全表快照
+    Export {
+        /// 输出文件，默认打到 stdout
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+        /// 只输出紧凑 JSON
+        #[arg(long)]
+        compact: bool,
+    },
+
+    /// 从快照整体替换导入
+    Import {
+        #[arg(long = "in", value_name = "PATH")]
+        input: PathBuf,
+        /// 目前只支持 replace（整体替换）
+        #[arg(long, default_value = "replace")]
+        mode: String,
+        /// 允许覆盖已有业务数据
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// 清理过期数据（幂等键等）
+    Gc {
+        /// 删掉多少天前的幂等键
+        #[arg(long, default_value_t = 7)]
+        idempotency_days: i64,
+    },
+
+    /// 收起件箱：当前任务、未读消息、通知、阻塞、近期事件
+    Inbox,
+
+    /// 推荐下一步该干什么（只给建议）
+    Next,
+
+    /// 输出 Agent 需要的上下文
+    Context {
+        #[arg(long)]
+        task: Option<String>,
+        /// 近似 token 预算
+        #[arg(long)]
+        budget: Option<usize>,
+    },
+
+    /// 决策记录
+    Decision {
+        #[command(subcommand)]
+        cmd: DecisionCmd,
+    },
+
+    /// 检查本机安装的副本与版本（暂不联网）
+    Update {
+        #[command(subcommand)]
+        cmd: UpdateCmd,
+    },
+
+    /// 阻塞等待与自己相关的下一条事件
+    Wait {
+        /// 最多等多久，支持 30s / 5m，纯数字视为秒
+        #[arg(long, default_value = "300s", value_name = "DURATION")]
+        timeout: String,
+        /// 轮询间隔
+        #[arg(long, default_value = "1s", value_name = "DURATION")]
+        interval: String,
+        /// 只等指定 Agent 发给我的消息
+        #[arg(long, value_name = "NAME")]
+        from: Option<String>,
+        /// 只等与指定任务相关的事件
+        #[arg(long, value_name = "TASK")]
+        task: Option<String>,
+        /// 只等指定类型的事件
+        #[arg(long = "event", value_name = "TYPE")]
+        event_type: Option<String>,
+        /// 从指定事件序号之后开始（默认读本机游标）
+        #[arg(long, value_name = "N")]
+        from_cursor: Option<i64>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum UpdateCmd {
+    /// 只查本机：当前运行哪份、机器上还有几份、本地清单声明的最新版本
+    Check {
+        /// 额外检查的二进制，可重复
+        #[arg(long = "path", value_name = "EXE")]
+        path: Vec<PathBuf>,
+        /// 指定本地 latest.json 清单
+        #[arg(long, value_name = "FILE")]
+        manifest: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MsgCmd {
+    /// 发送消息
+    Send {
+        /// 收件 Agent 名称
+        #[arg(long)]
+        to: String,
+        #[arg(long = "type", default_value = "request")]
+        msg_type: String,
+        /// 关联任务
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long, default_value = "")]
+        subject: String,
+        /// 正文；不给则从 stdin 读
+        #[arg(long)]
+        body: Option<String>,
+    },
+    /// 列出我的消息
+    List {
+        /// 只看未读（pending）
+        #[arg(long)]
+        unread: bool,
+        #[arg(long)]
+        task: Option<String>,
+    },
+    /// 回复某条消息
+    Reply {
+        /// 消息编号，如 MSG-001
+        msg: String,
+        #[arg(long)]
+        body: Option<String>,
+    },
+    /// 确认收到
+    Ack { msg: String },
+    /// 标记已解决
+    Resolve { msg: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EventCmd {
+    /// 查看历史事件
+    List {
+        /// 从哪个事件序号之后开始
+        #[arg(long, default_value_t = 0)]
+        since: i64,
+        #[arg(long = "type")]
+        event_type: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TaskCmd {
+    /// 创建任务
+    Create {
+        title: String,
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long, default_value = "normal")]
+        priority: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        /// 验收条件，可重复
+        #[arg(long = "accept", value_name = "TEXT")]
+        acceptance: Vec<String>,
+    },
+    /// 列出任务
+    List {
+        #[arg(long)]
+        status: Option<String>,
+        /// 只看我负责的
+        #[arg(long)]
+        mine: bool,
+        #[arg(long)]
+        role: Option<String>,
+    },
+    /// 列出当前身份可认领的任务
+    Available,
+    /// 认领任务
+    Claim { task: String },
+    /// 指派任务（human / reviewer / lead）
+    Assign {
+        task: String,
+        #[arg(long)]
+        to: String,
+    },
+    /// 开始执行
+    Start { task: String },
+    /// 标记阻塞
+    Block {
+        task: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// 提交任务
+    Submit { task: String },
+    /// 开始审核
+    Review { task: String },
+    /// 打回
+    Reject {
+        task: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// 确认完成
+    Complete { task: String },
+    /// 取消任务
+    Cancel { task: String },
+    /// 释放认领
+    Release { task: String },
+
+    /// 声明 TASK 依赖另一条任务
+    Depend {
+        task: String,
+        depends_on: String,
+        /// hard / soft / interface
+        #[arg(long = "type", default_value = "hard")]
+        dep_type: String,
+    },
+
+    /// 解除依赖
+    Undepend { task: String, depends_on: String },
+
+    /// 查看依赖
+    Deps { task: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DecisionCmd {
+    /// 提出决策
+    Propose {
+        title: String,
+        #[arg(long, default_value = "global")]
+        scope: String,
+        #[arg(long, default_value = "")]
+        body: String,
+        /// 取代哪条旧决策，如 DEC-001
+        #[arg(long)]
+        supersedes: Option<String>,
+    },
+    /// 定案（human / reviewer / lead）
+    Accept { decision: String },
+    /// 否决
+    Reject { decision: String },
+    /// 列出决策
+    List {
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        scope: Option<String>,
+    },
+    /// 导出为 Markdown
+    Export {
+        #[arg(long)]
+        status: Option<String>,
+    },
+}
