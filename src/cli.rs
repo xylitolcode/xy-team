@@ -50,8 +50,12 @@ pub enum Command {
 
     /// 注册 Agent 并颁发本机凭证
     Join {
+        /// 用户给它的名字，如“老金”
         #[arg(long)]
         name: String,
+        /// 它实际所在的平台，如 doubao / claude-code / codex
+        #[arg(long)]
+        platform: Option<String>,
         /// 初始角色
         #[arg(long)]
         role: Option<String>,
@@ -113,6 +117,16 @@ pub enum Command {
         /// 允许覆盖已有业务数据
         #[arg(long)]
         force: bool,
+    },
+
+    /// 重新生成 TASKS.md 与 .agent-team/README.md（写命令会自动做，这里手动兜底）
+    Render {
+        /// 只检查看板是不是最新的，不写文件
+        #[arg(long)]
+        check: bool,
+        /// 只重写 TASKS.md
+        #[arg(long)]
+        tasks_only: bool,
     },
 
     /// 清理过期数据（幂等键等）
@@ -284,13 +298,32 @@ pub enum TaskCmd {
         /// 只看我负责的
         #[arg(long)]
         mine: bool,
+        /// 只看我参与（非负责人）的
+        #[arg(long)]
+        participating: bool,
         #[arg(long)]
         role: Option<String>,
     },
     /// 列出当前身份可认领的任务
     Available,
+    /// 查看单个任务全貌（描述、验收、依赖、参与者、近期事件）
+    Show { task: String },
     /// 认领任务
     Claim { task: String },
+    /// 加入任务，成为参与者（不改负责人，只是共享上下文与通知）
+    Join {
+        task: String,
+        /// 你在这个任务里的分工，如 backend / review
+        #[arg(long)]
+        role: Option<String>,
+    },
+    /// 退出任务；带 --member 时是创建者/审核者把人移出
+    Leave {
+        task: String,
+        /// 要移出的 Agent 名字，默认是自己（--agent 是全局身份参数，这里用 --member）
+        #[arg(long, value_name = "NAME")]
+        member: Option<String>,
+    },
     /// 指派任务（human / reviewer / lead）
     Assign {
         task: String,

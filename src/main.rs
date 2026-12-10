@@ -5,6 +5,7 @@ mod config;
 mod db;
 mod decisions;
 mod deps;
+mod docs;
 mod error;
 mod events;
 mod identity;
@@ -86,10 +87,49 @@ fn main() {
 }
 
 fn run(cli: &Cli) -> Result<Report> {
-    if let (Some(label), Some(request_id)) = (write_label(&cli.command), cli.request_id.as_deref()) {
-        return run_idempotent(cli, label, request_id);
+    let outcome = if let (Some(label), Some(request_id)) = (write_label(&cli.command), cli.request_id.as_deref())
+    {
+        run_idempotent(cli, label, request_id)
+    } else {
+        dispatch(cli)
+    };
+    // 任何写命令跑完都刷新人读文档；失败不影响主命令结果
+    if outcome.is_ok() && is_mutating(&cli.command) {
+        if let Ok(root) = project::resolve_root(cli.project.as_deref()) {
+            let _ = docs::render(&root);
+        }
     }
-    dispatch(cli)
+    outcome
+}
+
+/// 会不会改业务数据。查询、导出、更新二进制都不算。
+fn is_mutating(cmd: &Command) -> bool {
+    match cmd {
+        Command::Init { .. } | Command::Join { .. } | Command::Claim { .. } | Command::Import { .. } => true,
+        Command::Task { cmd } => matches!(
+            cmd,
+            TaskCmd::Create { .. }
+                | TaskCmd::Claim { .. }
+                | TaskCmd::Assign { .. }
+                | TaskCmd::Join { .. }
+                | TaskCmd::Leave { .. }
+                | TaskCmd::Start { .. }
+                | TaskCmd::Block { .. }
+                | TaskCmd::Submit { .. }
+                | TaskCmd::Review { .. }
+                | TaskCmd::Reject { .. }
+                | TaskCmd::Complete { .. }
+                | TaskCmd::Cancel { .. }
+                | TaskCmd::Release { .. }
+                | TaskCmd::Depend { .. }
+                | TaskCmd::Undepend { .. }
+        ),
+        Command::Msg { cmd } => !matches!(cmd, MsgCmd::List { .. }),
+        Command::Decision { cmd } => {
+            !matches!(cmd, DecisionCmd::List { .. } | DecisionCmd::Export { .. })
+        }
+        _ => false,
+    }
 }
 
 /// 带 --request-id 的写命令走这里：同一 request-id 只真正执行一次
@@ -130,6 +170,8 @@ fn write_label(cmd: &Command) -> Option<&'static str> {
         Command::Task { cmd } => Some(match cmd {
             TaskCmd::Create { .. } => "task.create",
             TaskCmd::Claim { .. } => "task.claim",
+            TaskCmd::Join { .. } => "task.join",
+            TaskCmd::Leave { .. } => "task.leave",
             TaskCmd::Assign { .. } => "task.assign",
             TaskCmd::Start { .. } => "task.start",
             TaskCmd::Block { .. } => "task.block",
@@ -141,7 +183,9 @@ fn write_label(cmd: &Command) -> Option<&'static str> {
             TaskCmd::Release { .. } => "task.release",
             TaskCmd::Depend { .. } => "task.depend",
             TaskCmd::Undepend { .. } => "task.undepend",
-            TaskCmd::List { .. } | TaskCmd::Available | TaskCmd::Deps { .. } => return None,
+            TaskCmd::List { .. } | TaskCmd::Available | TaskCmd::Deps { .. } | TaskCmd::Show { .. } => {
+                return None
+            }
         }),
         Command::Msg { cmd } => match cmd {
             MsgCmd::Send { .. } => Some("msg.send"),
@@ -164,13 +208,14 @@ fn write_label(cmd: &Command) -> Option<&'static str> {
 fn dispatch(cli: &Cli) -> Result<Report> {
     match &cli.command {
         Command::Init { name, path } => cmd_init(name.as_deref(), path.as_deref()),
-        Command::Join { name, role, capabilities, rotate } => {
-            cmd_join(cli, name, role.as_deref(), capabilities.as_deref(), *rotate)
+        Command::Join { name, platform, role, capabilities, rotate } => {
+            cmd_join(cli, name, platform.as_deref(), role.as_deref(), capabilities.as_deref(), *rotate)
         }
         Command::Claim { role } => cmd_claim(cli, role),
         Command::Whoami => cmd_whoami(cli),
         Command::Agents => cmd_agents(cli),
         Command::Schema => cmd_schema(cli),
+        Command::Render { check, tasks_only } => cmd_render(cli, *check, *tasks_only),
         Command::Task { cmd } => cmd_task(cli, cmd),
         Command::Msg { cmd } => cmd_msg(cli, cmd),
         Command::Event { cmd } => cmd_event(cli, cmd),
@@ -260,11 +305,15 @@ fn cmd_init(name: Option<&str>, path: Option<&std::path::Path>) -> Result<Report
 fn cmd_join(
     cli: &Cli,
     name: &str,
+    platform: Option<&str>,
     role: Option<&str>,
     capabilities: Option<&str>,
     rotate: bool,
 ) -> Result<Report> {
     identity::validate_name(name)?;
+    if let Some(platform) = platform {
+        identity::validate_platform(platform)?;
+    }
     let ctx = project_ctx(cli)?;
     let mut conn = open_db(&ctx)?;
 
@@ -287,6 +336,11 @@ fn cmd_join(
                 |r| r.get(0),
             )?;
 
+            // 花名不变、平台可以补记：先 join 再想起来写 --platform 也能纠正
+            if let Some(platform) = platform {
+                agents::set_platform(&tx, &existing.id, platform)?;
+            }
+
             if rotate || !identity::has_token(&ctx.project_id, name) {
                 let token = identity::new_token();
                 identity::write_token(&ctx.project_id, name, &token)?;
@@ -306,11 +360,14 @@ fn cmd_join(
         }
         None => {
             let token = identity::new_token();
-            let agent = agents::create(&tx, name, role, &caps, &identity::hash_token(&token))?;
+            let agent = agents::create(&tx, name, platform, role, &caps, &identity::hash_token(&token))?;
             identity::write_token(&ctx.project_id, name, &token)?;
             (agent, "已注册并颁发凭证")
         }
     };
+
+    // 平台/角色可能在上面被补记过，重新读一次，别把旧值回给调用方
+    let agent = agents::find_by_id(&tx, &agent.id)?.unwrap_or(agent);
 
     identity::set_default_agent(&ctx.project_id, name)?;
 
@@ -321,16 +378,17 @@ fn cmd_join(
             &agent.id,
             "agent",
             &agent.id,
-            json!({"name": agent.name, "role": agent.role}),
+            json!({"name": agent.name, "platform": agent.platform, "role": agent.role}),
         )?;
     }
     tx.commit()?;
 
     let token_file = identity::token_path(&ctx.project_id, name)?;
     let text = format!(
-        "Agent: {} ({})\n状态: {}\n角色: {}\n凭证: {}\n{}",
+        "Agent: {} ({})\n平台: {}\n状态: {}\n角色: {}\n凭证: {}\n{}",
         agent.name,
         agent.id,
+        agent.platform.clone().unwrap_or_else(|| "-".to_string()),
         agent.status,
         agent.role.clone().unwrap_or_else(|| "-".to_string()),
         token_file.display(),
@@ -374,11 +432,12 @@ fn cmd_whoami(cli: &Cli) -> Result<Report> {
     let actor = authenticate(&conn, &ctx, cli)?;
 
     let text = format!(
-        "项目: {}\n项目 ID: {}\nAgent: {} ({})\n角色: {}\n状态: {}",
+        "项目: {}\n项目 ID: {}\nAgent: {} ({})\n平台: {}\n角色: {}\n状态: {}",
         ctx.project_name,
         ctx.project_id,
         actor.name,
         actor.id,
+        actor.platform.clone().unwrap_or_else(|| "-".to_string()),
         actor.role.clone().unwrap_or_else(|| "-".to_string()),
         actor.status
     );
@@ -398,6 +457,10 @@ fn cmd_agents(cli: &Cli) -> Result<Report> {
     let now = now_ts();
 
     let mut text = String::new();
+    text.push_str(&format!(
+        "{:<16} {:<14} {:<10} {:<10} {}\n",
+        "名字", "平台", "角色", "状态", "最近活跃"
+    ));
     for agent in &list {
         let derived = if now - agent.last_seen_at > OFFLINE_AFTER_SECS {
             "offline"
@@ -405,22 +468,23 @@ fn cmd_agents(cli: &Cli) -> Result<Report> {
             agent.status.as_str()
         };
         text.push_str(&format!(
-            "{:<20} {:<12} {:<10} last_seen {}\n",
+            "{:<16} {:<14} {:<10} {:<10} {}\n",
             agent.name,
+            agent.platform.clone().unwrap_or_else(|| "-".to_string()),
             agent.role.clone().unwrap_or_else(|| "-".to_string()),
             derived,
-            agent.last_seen_at
+            util::ago(agent.last_seen_at)
         ));
     }
     if list.is_empty() {
-        text.push_str("暂无 Agent，先执行 team join --name <name>");
+        text.push_str("暂无 Agent，先执行 team join --name <name> --platform <doubao|claude-code|codex>");
     }
 
     let data = json!({
         "agents": list.iter().map(|a| {
             let derived = if now - a.last_seen_at > OFFLINE_AFTER_SECS { "offline" } else { a.status.as_str() };
             json!({
-                "id": a.id, "name": a.name, "role": a.role,
+                "id": a.id, "name": a.name, "platform": a.platform, "role": a.role,
                 "status": derived, "last_seen_at": a.last_seen_at,
             })
         }).collect::<Vec<_>>(),
@@ -465,6 +529,46 @@ fn cmd_schema(cli: &Cli) -> Result<Report> {
     Ok(Report { text: text.trim_end().to_string(), data })
 }
 
+// ---------------------------------------------------------------- render
+
+fn cmd_render(cli: &Cli, check: bool, tasks_only: bool) -> Result<Report> {
+    let root = project::resolve_root(cli.project.as_deref())?;
+
+    if check {
+        let current = docs::is_rendered(&root)?;
+        let text = if current {
+            "TASKS.md 是最新的".to_string()
+        } else {
+            "TASKS.md 已过期，跑一次 team render 重算".to_string()
+        };
+        return Ok(Report { text, data: json!({"up_to_date": current}) });
+    }
+
+    if tasks_only {
+        let path = docs::render_tasks(&root)?;
+        return Ok(Report {
+            text: format!("已重写 {}", path.display()),
+            data: json!({ "tasks_md": path.to_string_lossy() }),
+        });
+    }
+
+    let outcome = docs::render(&root)?;
+    let text = format!(
+        "已重写 {}\n{} {}",
+        outcome.tasks_md.display(),
+        outcome.readme_md.display(),
+        if outcome.readme_rewritten { "（内容有更新）" } else { "（已是最新）" }
+    );
+    Ok(Report {
+        text,
+        data: json!({
+            "tasks_md": outcome.tasks_md.to_string_lossy(),
+            "readme_md": outcome.readme_md.to_string_lossy(),
+            "readme_rewritten": outcome.readme_rewritten,
+        }),
+    })
+}
+
 // ---------------------------------------------------------------- tasks
 
 fn cmd_task(cli: &Cli, cmd: &TaskCmd) -> Result<Report> {
@@ -485,7 +589,11 @@ fn cmd_task(cli: &Cli, cmd: &TaskCmd) -> Result<Report> {
             )?;
             Ok(single_task_report(format!("已创建 {}", task.code), &task))
         }
-        TaskCmd::List { status, mine, role } => {
+        TaskCmd::List { status, mine, participating, role } => {
+            if *participating {
+                let items = tasks::participating(&conn, &actor)?;
+                return Ok(task_list_report(&items));
+            }
             let assignee = if *mine { Some(actor.name.as_str()) } else { None };
             let items = tasks::list(&conn, status.as_deref(), assignee, role.as_deref())?;
             Ok(task_list_report(&items))
@@ -499,6 +607,22 @@ fn cmd_task(cli: &Cli, cmd: &TaskCmd) -> Result<Report> {
                 }
             }
             Ok(task_list_report(&items))
+        }
+        TaskCmd::Show { task } => {
+            let t = tasks::get(&conn, task)?;
+            Ok(task_show_report(&conn, &t))
+        }
+        TaskCmd::Join { task, role } => {
+            let t = tasks::join_task(&mut conn, &actor, task, role.as_deref())?;
+            Ok(single_task_report(
+                format!("{} 已加入 {} 的协作", actor.display(), t.code),
+                &t,
+            ))
+        }
+        TaskCmd::Leave { task, member } => {
+            let t = tasks::leave_task(&mut conn, &actor, task, member.as_deref())?;
+            let who = member.clone().unwrap_or_else(|| actor.name.clone());
+            Ok(single_task_report(format!("{who} 已退出 {}", t.code), &t))
         }
         TaskCmd::Claim { task } => {
             let t = tasks::apply(&mut conn, &actor, task, Op::Claim, None)?;
@@ -578,15 +702,44 @@ fn cmd_task(cli: &Cli, cmd: &TaskCmd) -> Result<Report> {
 
 fn task_line(task: &Task) -> String {
     let role = task.role.clone().unwrap_or_else(|| "-".to_string());
-    let assignee = task.assignee_name.clone().unwrap_or_else(|| "-".to_string());
+    let (badge, label) = status_label(&task.status);
+    let status = format!("{badge} {label}");
     let reason = match (task.status.as_str(), task.block_reason.as_ref()) {
         ("blocked", Some(r)) => format!("  // {r}"),
         _ => String::new(),
     };
+    // 参与者跟在标题后面，一眼能看出谁在一起干
+    let crew = if task.participants.is_empty() {
+        String::new()
+    } else {
+        let names: Vec<String> = task.participants.iter().map(|p| p.display()).collect();
+        format!("  ⊕{}", names.join(","))
+    };
     format!(
-        "{:<9} {:<12} {:<6} {:<10} {:<14} {}{}",
-        task.code, task.status, task.priority, role, assignee, task.title, reason
+        "{}{}{}{}{}{}{}{}",
+        util::pad_to(&task.code, 10),
+        util::pad_to(&status, 16),
+        util::pad_to(&task.priority, 8),
+        util::pad_to(&role, 12),
+        util::pad_to(&task.assignee_display(), 20),
+        task.title,
+        crew,
+        reason
     )
+}
+
+fn status_label(status: &str) -> (&'static str, &'static str) {
+    match status {
+        "available" => ("⏳", "待认领"),
+        "claimed" => ("📌", "已认领"),
+        "in_progress" => ("🚀", "进行中"),
+        "blocked" => ("🛑", "阻塞"),
+        "submitted" => ("👀", "待审核"),
+        "reviewing" => ("🔍", "审核中"),
+        "completed" => ("✅", "已完成"),
+        "cancelled" => ("⚪", "已取消"),
+        _ => ("•", "未知"),
+    }
 }
 
 fn single_task_report(lead: String, task: &Task) -> Report {
@@ -596,11 +749,92 @@ fn single_task_report(lead: String, task: &Task) -> Report {
     }
 }
 
+fn task_show_report(conn: &rusqlite::Connection, task: &Task) -> Report {
+    let mut text = String::new();
+    text.push_str(&format!("{}  {}\n", task.code, task.title));
+    text.push_str(&format!(
+        "状态 {} · 优先级 {} · 角色 {} · 负责人 {}\n",
+        status_label(&task.status).1,
+        task.priority,
+        task.role.clone().unwrap_or_else(|| "不限".into()),
+        task.assignee_display()
+    ));
+    if !task.description.trim().is_empty() {
+        text.push_str(&format!("\n{}\n", task.description.trim()));
+    }
+    if !task.acceptance_criteria.is_empty() {
+        text.push_str("\n验收标准:\n");
+        for item in &task.acceptance_criteria {
+            text.push_str(&format!("  - {item}\n"));
+        }
+    }
+    if let Some(reason) = &task.block_reason {
+        text.push_str(&format!("\n阻塞原因: {reason}\n"));
+    }
+
+    if task.participants.is_empty() {
+        text.push_str("\n参与者: 暂无（team task join <任务> 可以加入）\n");
+    } else {
+        text.push_str("\n参与者:\n");
+        for p in &task.participants {
+            text.push_str(&format!(
+                "  - {}{}（{}）\n",
+                p.display(),
+                p.role.clone().map(|r| format!(" · {r}")).unwrap_or_default(),
+                util::ago(p.joined_at)
+            ));
+        }
+    }
+
+    if let Ok(deps_list) = deps::of_task(conn, &task.id) {
+        if !deps_list.is_empty() {
+            text.push_str("\n依赖:\n");
+            for d in &deps_list {
+                text.push_str(&format!(
+                    "  - {} [{}] {} ({})\n",
+                    d.depends_on_code, d.dependency_type, d.depends_on_title, d.depends_on_status
+                ));
+            }
+        }
+    }
+
+    if let Ok(history) = conn
+        .prepare("SELECT type, created_at FROM events WHERE entity_id = ?1 ORDER BY id DESC LIMIT 8")
+        .and_then(|mut stmt| {
+            let rows = stmt
+                .query_map(rusqlite::params![task.id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    {
+        if !history.is_empty() {
+            text.push_str("\n近期事件:\n");
+            for (kind, ts) in history {
+                text.push_str(&format!("  - {kind} · {}\n", util::ago(ts)));
+            }
+        }
+    }
+
+    Report { text: text.trim_end().to_string(), data: json!({ "task": task }) }
+}
+
 fn task_list_report(items: &[Task]) -> Report {
     if items.is_empty() {
         return Report { text: "（无匹配任务）".to_string(), data: json!({ "tasks": [] }) };
     }
-    let text = items.iter().map(task_line).collect::<Vec<_>>().join("\n");
+    let header = format!(
+        "{}{}{}{}{}{}",
+        util::pad_to("任务", 10),
+        util::pad_to("状态", 16),
+        util::pad_to("优先级", 8),
+        util::pad_to("角色", 12),
+        util::pad_to("负责人", 20),
+        "标题"
+    );
+    let body = items.iter().map(task_line).collect::<Vec<_>>().join("\n");
+    let text = format!("{header}\n{body}");
     Report { text, data: json!({ "tasks": items }) }
 }
 
@@ -772,6 +1006,13 @@ fn cmd_inbox(cli: &Cli) -> Result<Report> {
         text.push_str("  （无）\n");
     }
 
+    if !boxed.participating_tasks.is_empty() {
+        text.push_str(&format!("\n参与中（不是我负责） {}\n", boxed.participating_tasks.len()));
+        for task in &boxed.participating_tasks {
+            text.push_str(&format!("  {}\n", task_line(task)));
+        }
+    }
+
     if !boxed.blocked.is_empty() {
         text.push_str("\n阻塞中\n");
         for task in &boxed.blocked {
@@ -795,6 +1036,7 @@ fn cmd_inbox(cli: &Cli) -> Result<Report> {
         text: text.trim_end().to_string(),
         data: json!({
             "tasks": boxed.current_tasks,
+            "participating_tasks": boxed.participating_tasks,
             "messages": boxed.pending_messages,
             "blocked": boxed.blocked,
             "notifications": boxed.notifications,

@@ -14,6 +14,7 @@ const EXPECTED_TABLES: &[&str] = &[
     "notifications",
     "projects",
     "task_dependencies",
+    "task_participants",
     "tasks",
 ];
 

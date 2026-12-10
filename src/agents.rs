@@ -3,26 +3,48 @@ use crate::util::now_ts;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
+/// 一个 Agent 身份由两件事共同描述：
+/// - `name`：用户给它起的名字（“你叫老金，加入这个项目”），项目内唯一
+/// - `platform`：它实际跑在哪个平台（doubao / claude-code / codex …），不唯一
+///
+/// 展示时写成 `老金 (doubao)`，机器读 JSON 时两个字段分开给。
 #[derive(Debug, Clone, Serialize)]
 pub struct Agent {
     pub id: String,
     pub name: String,
+    pub platform: Option<String>,
     pub role: Option<String>,
     pub status: String,
     pub created_at: i64,
     pub last_seen_at: i64,
 }
 
-const SELECT_COLS: &str = "id, name, role, status, created_at, last_seen_at";
+impl Agent {
+    /// 人类/终端里的一行身份：`老金 (doubao)`
+    pub fn display(&self) -> String {
+        display_identity(&self.name, self.platform.as_deref())
+    }
+}
+
+/// 统一的身份拼装，任务负责人、参与者、消息收发都走这里
+pub fn display_identity(name: &str, platform: Option<&str>) -> String {
+    match platform.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(platform) => format!("{name} ({platform})"),
+        None => name.to_string(),
+    }
+}
+
+const SELECT_COLS: &str = "id, name, platform, role, status, created_at, last_seen_at";
 
 fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Agent> {
     Ok(Agent {
         id: row.get(0)?,
         name: row.get(1)?,
-        role: row.get(2)?,
-        status: row.get(3)?,
-        created_at: row.get(4)?,
-        last_seen_at: row.get(5)?,
+        platform: row.get(2)?,
+        role: row.get(3)?,
+        status: row.get(4)?,
+        created_at: row.get(5)?,
+        last_seen_at: row.get(6)?,
     })
 }
 
@@ -56,6 +78,7 @@ pub fn list(conn: &Connection) -> Result<Vec<Agent>> {
 pub fn create(
     conn: &Connection,
     name: &str,
+    platform: Option<&str>,
     role: Option<&str>,
     capabilities: &[String],
     token_hash: &str,
@@ -63,12 +86,21 @@ pub fn create(
     let now = now_ts();
     let id = uuid::Uuid::new_v4().to_string();
     let caps = serde_json::to_string(capabilities).unwrap_or_else(|_| "[]".to_string());
+    let platform = platform.map(str::trim).filter(|p| !p.is_empty());
     conn.execute(
-        "INSERT INTO agents (id, name, role, capabilities, status, token_hash, last_seen_at, created_at)
-         VALUES (?1, ?2, ?3, ?4, 'idle', ?5, ?6, ?6)",
-        params![id, name, role, caps, token_hash, now],
+        "INSERT INTO agents (id, name, platform, role, capabilities, status, token_hash, last_seen_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'idle', ?6, ?7, ?7)",
+        params![id, name, platform, role, caps, token_hash, now],
     )?;
     find_by_id(conn, &id)?.ok_or_else(|| AppError::new(ErrorCode::Internal, "Agent 写入后读取失败"))
+}
+
+pub fn set_platform(conn: &Connection, agent_id: &str, platform: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE agents SET platform = ?1 WHERE id = ?2",
+        params![platform, agent_id],
+    )?;
+    Ok(())
 }
 
 pub fn set_token_hash(conn: &Connection, agent_id: &str, token_hash: &str) -> Result<()> {

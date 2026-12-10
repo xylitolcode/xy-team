@@ -10,6 +10,7 @@ pub const TABLES: &[&str] = &[
     "agents",
     "counters",
     "tasks",
+    "task_participants",
     "task_dependencies",
     "messages",
     "decisions",

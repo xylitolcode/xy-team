@@ -11,6 +11,7 @@ use serde::Serialize;
 #[derive(Debug, Serialize)]
 pub struct Inbox {
     pub current_tasks: Vec<Task>,
+    pub participating_tasks: Vec<Task>,
     pub pending_messages: Vec<Message>,
     pub notifications: Vec<Notice>,
     pub blocked: Vec<Task>,
@@ -62,6 +63,11 @@ fn notices(conn: &Connection, actor: &Agent, limit: i64) -> Result<Vec<Notice>> 
 
 pub fn inbox(conn: &Connection, actor: &Agent) -> Result<Inbox> {
     let current_tasks = my_open_tasks(conn, actor)?;
+    // 参与但不由我负责的任务：别和"我的活"混在一起
+    let participating_tasks: Vec<Task> = tasks::participating(conn, actor)?
+        .into_iter()
+        .filter(|t| t.assignee.as_deref() != Some(actor.id.as_str()))
+        .collect();
     let pending_messages = messages::list(conn, actor, true, None)?;
     let blocked = current_tasks.iter().filter(|t| t.status == "blocked").cloned().collect();
     let all = notices(conn, actor, 10)?;
@@ -84,7 +90,14 @@ pub fn inbox(conn: &Connection, actor: &Agent) -> Result<Inbox> {
     };
     let recent_events = all.into_iter().take(5).collect();
 
-    Ok(Inbox { current_tasks, pending_messages, notifications: unhandled, blocked, recent_events })
+    Ok(Inbox {
+        current_tasks,
+        participating_tasks,
+        pending_messages,
+        notifications: unhandled,
+        blocked,
+        recent_events,
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -222,8 +235,12 @@ pub fn context(
             "- 状态: {} · 优先级: {} · 负责: {}\n",
             task.status,
             task.priority,
-            task.assignee_name.clone().unwrap_or_else(|| "待认领".into())
+            task.assignee_display()
         ));
+        if !task.participants.is_empty() {
+            let names: Vec<String> = task.participants.iter().map(|p| p.display()).collect();
+            core.push_str(&format!("- 参与者: {}\n", names.join("、")));
+        }
         if !task.description.trim().is_empty() {
             core.push_str(&format!("\n{}\n", task.description.trim()));
         }

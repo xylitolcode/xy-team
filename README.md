@@ -111,8 +111,10 @@ V1 只做协作基础设施，不代替 Agent 写代码。
 
 ```text
 my-project/
+├── TASKS.md            # 自动生成的任务看板（人读，别手改）
 └── .agent-team/
     ├── config.toml
+    ├── README.md       # 自动生成的 Agent 自叙述文档（别手改）
     ├── state/
     │   └── team.db
     ├── context/
@@ -129,6 +131,7 @@ my-project/
 - `context/project.md`：人类可编辑的项目背景，`team context` 会读取。
 - `context/decisions/`：决策的 Markdown 导出，由 `team decision export` 生成。
 - `runtime/`：可随时清空，不做持久化。
+- `TASKS.md`、`.agent-team/README.md`：由 CLI 生成的两个文档，见 8.15。
 
 ## 3.2 默认 `.gitignore`
 
@@ -239,7 +242,8 @@ team update apply --manifest x.json  # 走本地清单，离线用
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | id | TEXT | Agent UUID |
-| name | TEXT | Agent 名称（项目内唯一） |
+| name | TEXT | 用户给的名字（项目内唯一），如 `老金` |
+| platform | TEXT | 实际所在平台，如 `doubao` / `claude-code` / `codex` |
 | role | TEXT | 当前角色 |
 | capabilities | TEXT | JSON 数组 |
 | status | TEXT | 当前状态 |
@@ -248,6 +252,10 @@ team update apply --manifest x.json  # 走本地清单，离线用
 | created_at | INTEGER | 创建时间 |
 
 `name` 加唯一索引。状态：`idle` / `working` / `blocked` / `waiting` / `offline`。
+
+**身份是两层。** `name` 是用户起的名字（“你叫老金，加入这个项目”），`platform` 是它跑在哪个客户端。两者分开存的好处：同一个人换平台不改名字，两个平台上的同一个花名也可能并存（`name` 唯一，所以不能真并存——要区分就换名字）。终端里统一显示成 `老金 (doubao)`。
+
+`name` 允许中文等非 ASCII 字符（1~32 个字符），只挡掉空白与 `/ \ : * ? " < > | .` 这些会破坏路径或终端输出的字符；`platform` 限定小写字母、数字和 `- _ .`。
 
 **`offline` 是推导值，不是系统判定死亡。** 每次命令执行都刷新 `last_seen_at`；超过阈值（默认 900 秒）在查询结果里显示为 `offline`，数据库不写入该值。
 
@@ -273,6 +281,26 @@ team update apply --manifest x.json  # 走本地清单，离线用
 | completed_at | INTEGER | 完成时间 |
 
 索引：`(status, priority)`、`(assignee, status)`。
+
+## 4.3.1 task_participants（schema v3 新增）
+
+任务可以由负责人之外的 Agent 主动加入，加入者记在这张表里。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| task_id | TEXT | 任务 id，外键到 `tasks` |
+| agent_id | TEXT | 参与者的 Agent id，外键到 `agents` |
+| role | TEXT | 自己在任务里的分工，如 `backend` / `review`，可空 |
+| joined_at | INTEGER | 加入时间 |
+
+主键 `(task_id, agent_id)`，所以重复加入天然幂等；索引 `agent_id` 供 `task list --participating` 和 `inbox` 使用。
+
+**参与者 ≠ 负责人。** 差别写死在权限上：
+
+- 参与者会收到该任务全部状态变化与指派的通知（和负责人、创建者同一个收件箱）。
+- 参与者**不能** `start` / `block` / `submit`，这些仍是负责人权限；想推进就是转正，由创建者 `team task assign`。
+- 参与者在 `team inbox` 里单列“参与中”，不和“我的活”混淆。
+- 已完成 / 已取消的任务不接受新参与者；负责人自己也不能"加入"自己的任务。
 
 ## 4.4 task_dependencies
 
@@ -425,6 +453,8 @@ BEGIN SELECT RAISE(ABORT, 'events is append-only'); END;
 
 `team join` 对已存在的 name 不覆盖凭证，复用已有记录；轮换凭证必须显式 `--rotate`。
 
+名字之外还有 `platform`：它不是身份依据，只是描述"这个 Agent 跑在哪个客户端"。所以同一个名字可以用 `--platform` 补记或纠正，不需要换凭证；换平台要换身份，就换个名字重新 `join`。
+
 ## 5.3 权限
 
 角色分 `human` 和 `agent`。
@@ -487,6 +517,7 @@ AGENT_JOINED  AGENT_ROLE_CLAIMED  AGENT_STATUS_CHANGED
 TASK_CREATED  TASK_ASSIGNED  TASK_CLAIMED  TASK_STARTED
 TASK_BLOCKED  TASK_SUBMITTED  TASK_REVIEW_STARTED  TASK_REJECTED
 TASK_COMPLETED  TASK_CANCELLED  TASK_RELEASED
+TASK_PARTICIPANT_JOINED  TASK_PARTICIPANT_LEFT
 
 MESSAGE_CREATED  MESSAGE_REPLIED  MESSAGE_ACKNOWLEDGED  MESSAGE_RESOLVED
 
@@ -546,22 +577,29 @@ team init
 ## 8.3 身份
 
 ```bash
-team join --name backend-agent --role backend --capabilities rust,sqlite
+team join --name 老金 --platform doubao --role backend --capabilities rust,sqlite
+team join --name 老金 --platform claude-code      # 补记/纠正平台，不换凭证
 team join --name backend-agent --rotate      # 重签凭证，旧凭证立即失效
 team claim backend
 team whoami
 team agents
 ```
 
-`join` 注册并颁发凭证，同名的重复 `join` 只复用记录、不换凭证；`claim` 认领角色；`whoami` 回显当前解析到的身份、角色与状态；`agents` 列出项目内 Agent 及推导状态。
+`join` 注册并颁发凭证，同名的重复 `join` 只复用记录、不换凭证；`claim` 认领角色；`whoami` 回显当前解析到的身份、平台、角色与状态；`agents` 列出项目内 Agent（名字 / 平台 / 角色 / 推导状态 / 最近活跃）。
+
+`--name` 是用户起的名字，允许中文；`--platform` 是它实际所在的客户端，取 `doubao` / `claude-code` / `codex` 这类小写标识，可省略。
 
 ## 8.4 任务
 
 ```bash
 team task create "实现登录 API" --role backend --priority high \
   --description "POST /auth/login" --accept "错误码齐全" --accept "有并发测试"
-team task list [--status available] [--role backend] [--mine]
+team task list [--status available] [--role backend] [--mine] [--participating]
 team task available
+team task show TASK-001
+team task join TASK-001 --role review
+team task leave TASK-001
+team task leave TASK-001 --member 小美
 team task claim TASK-001
 team task assign TASK-001 --to backend-agent
 team task start TASK-001
@@ -575,6 +613,10 @@ team task release TASK-001
 ```
 
 `--accept` 可重复，落进 `acceptance_criteria` 数组；`--priority` 缺省 `normal`。`assign` 只有创建者 / human / reviewer / lead 能用，且目标 Agent 的角色必须与任务要求的 `role` 一致，差一个就 `PERMISSION_DENIED`。
+
+`show` 一次给全：描述、验收标准、阻塞原因、参与者、依赖、近期事件——Agent 接手任务前先跑它，比连查四个命令省事。
+
+`join` 是后来者主动加入协作：可重复（幂等），会出现在 `task list --participating` 和 `inbox` 的“参与中”里，并开始接收该任务的通知。`leave` 默认退自己；带 `--member <名字>` 由创建者 / human / reviewer / lead 把别人移出（`--agent` 是全局身份参数，不能拿来做这个，所以另起名）。
 
 ## 8.5 消息
 
@@ -596,7 +638,7 @@ team msg resolve MSG-001
 team inbox
 ```
 
-返回：当前任务、待处理消息、新通知、阻塞事项、最近重要事件。默认不含已完成任务与无关历史。
+返回：当前任务、参与中的任务（非我负责）、待处理消息、新通知、阻塞事项、最近重要事件。默认不含已完成任务与无关历史。
 
 ## 8.7 下一步
 
@@ -687,6 +729,20 @@ team update apply --to 0.1.3 --dry-run
 ```
 
 `--version` 一行里同时给二进制版本和协议版本，脚本两边都能抓；`check` 与 `apply` 的判定规则见 3.5。`apply` 是替换**当前运行的那份**二进制，不碰项目状态库，跟当前目录是哪个项目无关，也不会写事件。
+
+## 8.15 人读文档（render）
+
+```bash
+team render              # 重写 TASKS.md 与 .agent-team/README.md
+team render --check      # 只检查看板是不是最新的，不写文件
+```
+
+两个文件都由 CLI 生成，**不鼓励手改**：
+
+- `TASKS.md`：任务看板。顶部一行汇总（进度条 + 各状态数量），然后按状态分组：进行中 / 已认领待开工 / 待认领 / 阻塞 / 待审核，已完成和已取消收进 `<details>` 折叠，免得刷屏。有依赖时附一张 mermaid 依赖图（GitHub、飞书都能直接渲染），最后是队友名册与已定决策。
+- `.agent-team/README.md`：面向 Agent 的自叙述文档——目录里每个文件是什么、身份两层怎么理解、任务状态机、参与者规则、消息与事件、幂等、命令速查、常见错误对照表。
+
+生成时机：**任何写命令成功后都会重写 `TASKS.md`**（派生文件，成本是几毫秒）；`README.md` 带版本标记，只在缺失或标记过期时重写，不会每次动它。文档格式版本变了就升 `docs::DOCS_VERSION`，旧文件会自动更新。写文档失败不影响主命令的结果。
 
 ---
 

@@ -2,18 +2,42 @@ use crate::error::{AppError, ErrorCode, Result};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-/// 名称合法字符：字母数字、-、_，长度 1..=64
+/// 花名合法字符：允许中日韩等非 ASCII 字符（“老金”“小美”都是正当名字），
+/// 只挡掉会破坏路径或终端阅读的字符，长度 1..=32
 pub fn validate_name(name: &str) -> Result<()> {
-    let ok_len = !name.is_empty() && name.chars().count() <= 64;
-    let ok_chars = name
+    let trimmed = name.trim();
+    let ok_len = !trimmed.is_empty() && trimmed.chars().count() <= 32;
+    let ok_chars = trimmed.chars().all(|c| {
+        !c.is_whitespace()
+            && !c.is_control()
+            && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '.')
+    });
+    let reserved = matches!(trimmed, "default" | "latest");
+    if ok_len && ok_chars && !reserved {
+        Ok(())
+    } else {
+        Err(AppError::new(
+            ErrorCode::Usage,
+            format!(
+                "Agent 名称不合法: {name:?}（1~32 个字符，不能含空白和 / \\ : * ? \" < > | . ，也不能是 default）"
+            ),
+        ))
+    }
+}
+
+/// 平台标识：doubao / claude-code / codex 这类，小写字母数字加 - _ .
+pub fn validate_platform(platform: &str) -> Result<()> {
+    let trimmed = platform.trim();
+    let ok_len = !trimmed.is_empty() && trimmed.chars().count() <= 32;
+    let ok_chars = trimmed
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'));
     if ok_len && ok_chars {
         Ok(())
     } else {
         Err(AppError::new(
             ErrorCode::Usage,
-            format!("Agent 名称不合法: {name:?}（仅允许字母、数字、- 和 _，长度 1~64）"),
+            format!("平台标识不合法: {platform:?}（1~32 个字符，小写字母、数字、- _ .）"),
         ))
     }
 }

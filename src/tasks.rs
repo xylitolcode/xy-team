@@ -19,6 +19,7 @@ pub struct Task {
     pub role: Option<String>,
     pub assignee: Option<String>,
     pub assignee_name: Option<String>,
+    pub assignee_platform: Option<String>,
     pub priority: String,
     pub status: String,
     pub acceptance_criteria: Vec<String>,
@@ -28,12 +29,40 @@ pub struct Task {
     pub updated_at: i64,
     pub submitted_at: Option<i64>,
     pub completed_at: Option<i64>,
+    /// 负责人之外主动加入的协作方
+    pub participants: Vec<Participant>,
+}
+
+impl Task {
+    /// 负责人展示名：`老金 (doubao)`，未认领时给“待认领”
+    pub fn assignee_display(&self) -> String {
+        match &self.assignee_name {
+            Some(name) => agents::display_identity(name, self.assignee_platform.as_deref()),
+            None => "待认领".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Participant {
+    pub agent_id: String,
+    pub name: String,
+    pub platform: Option<String>,
+    pub role: Option<String>,
+    pub joined_at: i64,
+}
+
+impl Participant {
+    pub fn display(&self) -> String {
+        agents::display_identity(&self.name, self.platform.as_deref())
+    }
 }
 
 const COLS: &str = "t.id, t.code, t.parent_id, t.title, t.description, t.role, t.assignee,
                     t.priority, t.status, t.acceptance_criteria, t.block_reason, t.created_by,
                     t.created_at, t.updated_at, t.submitted_at, t.completed_at,
-                    (SELECT name FROM agents WHERE agents.id = t.assignee) AS assignee_name";
+                    (SELECT name FROM agents WHERE agents.id = t.assignee) AS assignee_name,
+                    (SELECT platform FROM agents WHERE agents.id = t.assignee) AS assignee_platform";
 
 fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
     let criteria: String = row.get(9)?;
@@ -46,6 +75,7 @@ fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         role: row.get(5)?,
         assignee: row.get(6)?,
         assignee_name: row.get(16)?,
+        assignee_platform: row.get(17)?,
         priority: row.get(7)?,
         status: row.get(8)?,
         acceptance_criteria: serde_json::from_str(&criteria).unwrap_or_default(),
@@ -55,17 +85,54 @@ fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         updated_at: row.get(13)?,
         submitted_at: row.get(14)?,
         completed_at: row.get(15)?,
+        participants: Vec::new(),
     })
+}
+
+/// 一次查全表参与者，再按 task_id 分发，避免每条任务一次查询
+fn attach_participants(conn: &Connection, tasks: &mut [Task]) -> Result<()> {
+    if tasks.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT p.task_id, a.id, a.name, a.platform, p.role, p.joined_at
+         FROM task_participants p JOIN agents a ON a.id = p.agent_id
+         ORDER BY p.joined_at, a.name",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            Participant {
+                agent_id: row.get(1)?,
+                name: row.get(2)?,
+                platform: row.get(3)?,
+                role: row.get(4)?,
+                joined_at: row.get(5)?,
+            },
+        ))
+    })?;
+    let mut grouped: std::collections::HashMap<String, Vec<Participant>> =
+        std::collections::HashMap::new();
+    for row in rows {
+        let (task_id, participant) = row?;
+        grouped.entry(task_id).or_default().push(participant);
+    }
+    for task in tasks.iter_mut() {
+        if let Some(list) = grouped.get(&task.id) {
+            task.participants = list.clone();
+        }
+    }
+    Ok(())
 }
 
 /// 按 code（TASK-001）或 UUID 取任务
 pub fn get(conn: &Connection, reference: &str) -> Result<Task> {
     let sql = format!("SELECT {COLS} FROM tasks t WHERE t.code = ?1 OR t.id = ?1");
-    conn.query_row(&sql, params![reference], from_row)
-        .optional()?
-        .ok_or_else(|| {
-            AppError::new(ErrorCode::TaskNotFound, format!("任务 {reference} 不存在"))
-        })
+    let mut task = conn.query_row(&sql, params![reference], from_row).optional()?.ok_or_else(|| {
+        AppError::new(ErrorCode::TaskNotFound, format!("任务 {reference} 不存在"))
+    })?;
+    attach_participants(conn, std::slice::from_mut(&mut task))?;
+    Ok(task)
 }
 
 pub fn list(
@@ -110,6 +177,27 @@ pub fn list(
     for row in rows {
         out.push(row?);
     }
+    attach_participants(conn, &mut out)?;
+    Ok(out)
+}
+
+/// 我参与（不是负责人）的任务
+pub fn participating(conn: &Connection, actor: &Agent) -> Result<Vec<Task>> {
+    let sql = format!(
+        "SELECT {COLS} FROM tasks t
+         JOIN task_participants p ON p.task_id = t.id
+         WHERE p.agent_id = ?1
+           AND t.status NOT IN ('completed', 'cancelled')
+         ORDER BY CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END,
+                  t.updated_at DESC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![actor.id], from_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    attach_participants(conn, &mut out)?;
     Ok(out)
 }
 
@@ -126,6 +214,7 @@ pub fn available_for(conn: &Connection, actor: &Agent) -> Result<Vec<Task>> {
     for row in rows {
         out.push(row?);
     }
+    attach_participants(conn, &mut out)?;
     Ok(out)
 }
 
@@ -426,6 +515,10 @@ pub fn apply(
         recipients.push(actor.id.clone());
     }
     recipients.push(task.created_by.clone());
+    // 参与者跟负责人一样会收到状态变化，协同才成立
+    for participant in &task.participants {
+        recipients.push(participant.agent_id.clone());
+    }
     recipients.retain(|r| r != &actor.id);
     events::notify(&tx, event_id, &recipients)?;
 
@@ -517,6 +610,141 @@ pub fn assign(
     let mut recipients = vec![target.id.clone(), task.created_by.clone()];
     if let Some(old) = previous {
         recipients.push(old);
+    }
+    for participant in &task.participants {
+        recipients.push(participant.agent_id.clone());
+    }
+    recipients.retain(|r| r != &actor.id);
+    events::notify(&tx, event_id, &recipients)?;
+
+    let updated = get(&tx, &task.code)?;
+    tx.commit()?;
+    Ok(updated)
+}
+
+// ---------------------------------------------------------------- 参与者
+
+/// 任务还在推进中才允许加入；已完成/已取消的任务不再扩充协作面
+fn joinable(status: &str) -> bool {
+    !matches!(status, "completed" | "cancelled")
+}
+
+/// 后来者主动加入任务，成为参与者。
+/// 参与者不接管负责人职责，只是共享上下文、收通知、可以留消息。
+pub fn join_task(
+    conn: &mut Connection,
+    actor: &Agent,
+    reference: &str,
+    role: Option<&str>,
+) -> Result<Task> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get(&tx, reference)?;
+
+    if !joinable(&task.status) {
+        return Err(AppError::new(
+            ErrorCode::TaskStateInvalid,
+            format!("任务 {} 已 {}，不能再加入", task.code, task.status),
+        ));
+    }
+    if task.assignee.as_deref() == Some(actor.id.as_str()) {
+        return Err(AppError::new(
+            ErrorCode::Usage,
+            format!("{} 就是 {} 的负责人，无需再以参与者身份加入", actor.display(), task.code),
+        ));
+    }
+    if task.participants.iter().any(|p| p.agent_id == actor.id) {
+        // 幂等：重复加入不报错，只刷新角色
+        if let Some(role) = role {
+            tx.execute(
+                "UPDATE task_participants SET role = ?1 WHERE task_id = ?2 AND agent_id = ?3",
+                params![role, task.id, actor.id],
+            )?;
+        }
+        let updated = get(&tx, &task.code)?;
+        tx.commit()?;
+        return Ok(updated);
+    }
+
+    tx.execute(
+        "INSERT INTO task_participants (task_id, agent_id, role, joined_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![task.id, actor.id, role, now_ts()],
+    )?;
+
+    let event_id = events::append(
+        &tx,
+        "TASK_PARTICIPANT_JOINED",
+        &actor.id,
+        "task",
+        &task.id,
+        json!({"code": task.code, "participant": actor.display(), "role": role}),
+    )?;
+
+    let mut recipients = vec![task.created_by.clone()];
+    if let Some(assignee) = &task.assignee {
+        recipients.push(assignee.clone());
+    }
+    for participant in &task.participants {
+        recipients.push(participant.agent_id.clone());
+    }
+    recipients.retain(|r| r != &actor.id);
+    events::notify(&tx, event_id, &recipients)?;
+
+    let updated = get(&tx, &task.code)?;
+    tx.commit()?;
+    Ok(updated)
+}
+
+/// 退出任务：本人可以退，创建者 / human / reviewer / lead 也能踢人
+pub fn leave_task(
+    conn: &mut Connection,
+    actor: &Agent,
+    reference: &str,
+    target: Option<&str>,
+) -> Result<Task> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get(&tx, reference)?;
+
+    let leaving = match target {
+        Some(name) if name != actor.name => {
+            if !can_review(actor, &task.created_by) {
+                return Err(AppError::new(
+                    ErrorCode::PermissionDenied,
+                    "只有任务创建者或 human / reviewer / lead 可以把别人移出任务",
+                ));
+            }
+            let agent = agents::find_by_name(&tx, name)?.ok_or_else(|| {
+                AppError::new(ErrorCode::AgentNotFound, format!("Agent {name} 不存在"))
+            })?;
+            agent.id
+        }
+        _ => actor.id.clone(),
+    };
+
+    if !task.participants.iter().any(|p| p.agent_id == leaving) {
+        return Err(AppError::new(
+            ErrorCode::Usage,
+            format!("{} 不在 {} 的参与者里", target.unwrap_or(&actor.name), task.code),
+        ));
+    }
+
+    tx.execute(
+        "DELETE FROM task_participants WHERE task_id = ?1 AND agent_id = ?2",
+        params![task.id, leaving],
+    )?;
+
+    let event_id = events::append(
+        &tx,
+        "TASK_PARTICIPANT_LEFT",
+        &actor.id,
+        "task",
+        &task.id,
+        json!({"code": task.code, "participant": leaving}),
+    )?;
+
+    let mut recipients = vec![task.created_by.clone(), leaving];
+    if let Some(assignee) = &task.assignee {
+        recipients.push(assignee.clone());
     }
     recipients.retain(|r| r != &actor.id);
     events::notify(&tx, event_id, &recipients)?;

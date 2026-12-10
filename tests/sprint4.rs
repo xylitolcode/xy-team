@@ -340,14 +340,15 @@ fn team_token_identifies_agent_without_name() {
 }
 
 #[test]
-fn schema_is_at_v2_and_migrations_are_idempotent() {
+fn schema_is_at_latest_and_migrations_are_idempotent() {
     let s = Sandbox::new("schema");
     s.join("backend", "backend");
     let v = s.json("backend", &["schema"]);
-    assert_eq!(at(&v, &["data", "schema_version"]).as_u64().unwrap(), 2);
+    let latest = at(&v, &["data", "schema_version"]).as_u64().unwrap();
+    assert!(latest >= 3, "至少应到 v3（参与者表），实际 v{latest}");
 
     let out = s.raw(&["init"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let v = s.json("backend", &["schema"]);
-    assert_eq!(at(&v, &["data", "schema_version"]).as_u64().unwrap(), 2);
+    assert_eq!(at(&v, &["data", "schema_version"]).as_u64().unwrap(), latest);
 }
