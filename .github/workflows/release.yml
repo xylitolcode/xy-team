@@ -30,10 +30,10 @@ jobs:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             ext: tar.gz
-          # Intel Mac 能跑 arm64 包吗？不能。x64 包由 release-macos-x64.yml
-          # 单独补（macos-13 排队不稳），主流程只保证 Apple Silicon 原生。
-          - os: macos-14
-            target: aarch64-apple-darwin
+          # macos-14/15 这类默认标签在免费账号上解析成 arm64 配置，直接不支持；
+          # Intel Mac 用 macos-15-intel，产物是 x86_64-apple-darwin。
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
             ext: tar.gz
     runs-on: ${{ matrix.os }}
     steps:
