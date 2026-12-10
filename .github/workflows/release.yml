@@ -89,6 +89,8 @@ jobs:
     needs: build
     runs-on: ubuntu-22.04
     steps:
+      # gh release 需要一个 git 仓库上下文，不然连 tag 都认不出来
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -100,12 +102,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "release $TAG 已存在，直接补文件"
           else
-            gh release create "$TAG" --title "$TAG" --generate-notes --verify-tag
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes --verify-tag
           fi
-          gh release upload "$TAG" dist/*.zip dist/*.tar.gz dist/*.sha256 --clobber
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" dist/*.zip dist/*.tar.gz dist/*.sha256 --clobber
 
       - name: latest.json
         shell: bash
@@ -140,4 +142,4 @@ jobs:
             printf '\n  ]\n}\n'
           } > latest.json
           cat latest.json
-          gh release upload "$TAG" latest.json --clobber
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" latest.json --clobber
