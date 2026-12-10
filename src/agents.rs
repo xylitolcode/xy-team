@@ -84,8 +84,23 @@ pub fn set_role(conn: &Connection, agent_id: &str, role: &str) -> Result<()> {
     Ok(())
 }
 
+/// 状态真变了才落库并写事件；同值重复设置不留噪音事件
 pub fn set_status(conn: &Connection, agent_id: &str, status: &str) -> Result<()> {
+    let current: Option<String> = conn
+        .query_row("SELECT status FROM agents WHERE id = ?1", params![agent_id], |row| row.get(0))
+        .optional()?;
+    if current.as_deref() == Some(status) {
+        return Ok(());
+    }
     conn.execute("UPDATE agents SET status = ?1 WHERE id = ?2", params![status, agent_id])?;
+    crate::events::append(
+        conn,
+        "AGENT_STATUS_CHANGED",
+        agent_id,
+        "agent",
+        agent_id,
+        serde_json::json!({ "from": current, "to": status }),
+    )?;
     Ok(())
 }
 

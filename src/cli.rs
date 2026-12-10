@@ -143,7 +143,7 @@ pub enum Command {
         cmd: DecisionCmd,
     },
 
-    /// 检查本机安装的副本与版本（暂不联网）
+    /// 检查版本与自更新（check 只看，apply 换二进制）
     Update {
         #[command(subcommand)]
         cmd: UpdateCmd,

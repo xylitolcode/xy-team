@@ -76,7 +76,7 @@ V1 只做协作基础设施，不代替 Agent 写代码。
 两个容易误解的边界，提前写死：
 
 - **同一物理项目目录。** 多 Agent 必须连接同一个 `team.db`。三个 Git Worktree 就是三个数据库，状态不互通。独立 Worktree、跨机器协作留给后续版本。
-- **Git 不负责同步状态。** `.agent-team/state/` 已在 `.gitignore` 中，SQLite 不做 Git 合并。共享靠 `team export` / `team import`（见 8.11）。
+- **Git 不负责同步状态。** `.agent-team/state/` 已在 `.gitignore` 中，SQLite 不做 Git 合并。共享靠 `team export` / `team import`（见 8.12）。
 
 ---
 
@@ -495,6 +495,11 @@ DECISION_CREATED  DECISION_UPDATED
 TASK_DEPENDENCY_CREATED  TASK_DEPENDENCY_RESOLVED
 ```
 
+两个容易误读的：
+
+- `AGENT_STATUS_CHANGED` 只在状态**真的变了**时写一条，`claim` 和 `start` 都落到 `working`，只记首次。payload 带 `{from, to}`。
+- `TASK_DEPENDENCY_RESOLVED` 只由 `task undepend` 触发，上游任务完成不会自动触发——依赖解除是显式动作，不做隐式推断。
+
 ## 7.2 事务一致性
 
 事件写入与业务状态更新必须在同一个 SQLite 事务里。以提交任务为例：
@@ -541,19 +546,21 @@ team init
 ## 8.3 身份
 
 ```bash
-team join --name backend-agent
+team join --name backend-agent --role backend --capabilities rust,sqlite
+team join --name backend-agent --rotate      # 重签凭证，旧凭证立即失效
 team claim backend
 team whoami
 team agents
 ```
 
-`join` 注册并颁发凭证；`claim` 认领角色；`whoami` 回显当前解析到的身份、角色与状态；`agents` 列出项目内 Agent 及推导状态。
+`join` 注册并颁发凭证，同名的重复 `join` 只复用记录、不换凭证；`claim` 认领角色；`whoami` 回显当前解析到的身份、角色与状态；`agents` 列出项目内 Agent 及推导状态。
 
 ## 8.4 任务
 
 ```bash
-team task create "实现登录 API" --role backend --priority high
-team task list [--status available] [--mine]
+team task create "实现登录 API" --role backend --priority high \
+  --description "POST /auth/login" --accept "错误码齐全" --accept "有并发测试"
+team task list [--status available] [--role backend] [--mine]
 team task available
 team task claim TASK-001
 team task assign TASK-001 --to backend-agent
@@ -567,16 +574,21 @@ team task cancel TASK-001
 team task release TASK-001
 ```
 
+`--accept` 可重复，落进 `acceptance_criteria` 数组；`--priority` 缺省 `normal`。`assign` 只有创建者 / human / reviewer / lead 能用，且目标 Agent 的角色必须与任务要求的 `role` 一致，差一个就 `PERMISSION_DENIED`。
+
 ## 8.5 消息
 
 ```bash
-team msg send agent-001 --type question --task TASK-001 \
+team msg send --to backend-agent --type question --task TASK-001 \
   --subject "接口返回格式" --body "请确认登录接口返回字段。"
+team msg send --to backend-agent --type blocker --body "$(cat reason.txt)"
 team msg list [--unread] [--task TASK-001]
 team msg reply MSG-001 --body "返回 access_token 和 user 对象。"
 team msg ack MSG-001
 team msg resolve MSG-001
 ```
+
+收件人走 `--to`，不收位置参数；`--type` 缺省 `request`；`--body` 不给就从 stdin 读，长正文不必跟 shell 引号搏斗。发送者由 token 决定，没有 `--from`。
 
 ## 8.6 收件箱
 
@@ -626,7 +638,17 @@ team decision export
 
 `accept` 只能由 Human 或审核者执行；`supersedes` 链式版本，旧决策自动置为 `superseded`。
 
-## 8.11 导入导出
+## 8.11 事件与 schema
+
+```bash
+team event list                       # 最近 50 条
+team event list --since 120 --type TASK_SUBMITTED --limit 20
+team schema                           # 已建表与 user_version
+```
+
+`event list` 是事后复盘和调试用的，`wait` 是阻塞式等新事件的，两者都不改游标、不改确认状态。`schema` 打印每张表的列与索引，迁移是否真的跑过看它最快。
+
+## 8.12 导入导出
 
 ```bash
 team export --out team-snapshot.json
@@ -635,7 +657,7 @@ team import --in team-snapshot.json --mode replace
 
 `export` 输出全表 JSON 快照（含 `protocol_version` 与 `schema_version`）。`import` 是**整体替换**，不是合并；目标库非空时必须显式 `--force`。初稿在 `.gitignore` 里排除了 `state/` 却承诺"显式导入导出"，命令在此之前是不存在的，现在补上。
 
-## 8.12 幂等与清理
+## 8.13 幂等与清理
 
 ```bash
 team --request-id req-42 task create "实现登录 API" --role backend
@@ -653,7 +675,7 @@ team gc --idempotency-days 7
 5. 占位超过 60 秒仍未落地（进程被 kill），下次请求接管它，不永久卡死。
 6. `team gc` 清掉超期的幂等键，默认 7 天，清完同 id 可再用。
 
-## 8.13 版本与更新
+## 8.14 版本与更新
 
 ```bash
 team --version                        # team 0.1.1 (protocol 1)
@@ -678,6 +700,7 @@ team wait --from agent-001 --timeout 300s
 team wait --task TASK-001 --timeout 300s
 team wait --event TASK_SUBMITTED --timeout 300s
 team wait --interval 2s --timeout 600s
+team wait --from-cursor 120 --timeout 60s       # 从指定事件序号之后开始
 ```
 
 ## 9.2 流程
@@ -733,13 +756,41 @@ sleep(interval，默认 1s)
   "protocol_version": "1",
   "error": {
     "code": "TASK_ALREADY_CLAIMED",
-    "message": "TASK-001 is claimed by backend-agent",
-    "details": { "assignee": "agent-001" }
+    "message": "TASK-001 已被 backend-agent 认领",
+    "details": { "assignee": "agent-001" },
+    "cause": null
   }
 }
 ```
 
-错误码固定枚举，便于 Agent 分支判断：`PROJECT_NOT_FOUND`、`AGENT_NOT_FOUND`、`AUTH_FAILED`、`PERMISSION_DENIED`、`TASK_NOT_FOUND`、`TASK_STATE_INVALID`、`TASK_ALREADY_CLAIMED`、`DEPENDENCY_CYCLE`、`DEPENDENCY_UNSATISFIED`、`MESSAGE_NOT_FOUND`、`IDEMPOTENT_REPLAY`、`TIMEOUT`、`INTERNAL`。
+`cause` 是底层原因的透传位（IO / 数据库错误的原始信息），正常业务错误为 `null`；`details` 因错误而异，可能为 `null`。
+
+错误码固定枚举，按域分组：
+
+| 域 | 错误码 |
+|---|---|
+| 项目 | `PROJECT_NOT_FOUND`、`PROJECT_ALREADY_INITIALIZED`、`CONFIG_INVALID` |
+| 身份 | `AGENT_NOT_FOUND`、`AUTH_FAILED`、`PERMISSION_DENIED` |
+| 任务 | `TASK_NOT_FOUND`、`TASK_STATE_INVALID`、`TASK_ALREADY_CLAIMED`、`DEPENDENCY_CYCLE` |
+| 消息 | `MESSAGE_NOT_FOUND`、`MESSAGE_STATE_INVALID` |
+| 决策 | `DECISION_NOT_FOUND`、`DECISION_STATE_INVALID` |
+| 快照 | `SNAPSHOT_INVALID`、`SNAPSHOT_VERSION_MISMATCH`、`SNAPSHOT_TARGET_NOT_EMPTY` |
+| 幂等 | `REQUEST_ID_CONFLICT`、`REQUEST_IN_PROGRESS` |
+| 更新 | `NETWORK_ERROR`、`UPDATE_FAILED` |
+| 运行 | `TIMEOUT`、`INTERRUPTED`、`USAGE_ERROR`、`IO_ERROR`、`DB_ERROR`、`INTERNAL` |
+
+退出码：
+
+| 码 | 含义 |
+|---|---|
+| 0 | 成功 |
+| 1 | 业务错误（`ok: false`，看 `error.code`） |
+| 2 | 用法错误 / `wait` 超时 |
+| 3 | 不在项目内（`PROJECT_NOT_FOUND`） |
+| 4 | 身份校验失败（`AUTH_FAILED`） |
+| 130 | Ctrl+C 中断（`INTERRUPTED`） |
+
+脚本按退出码分五行就够，要细判再看 `error.code`。
 
 `protocol_version` 只做加法：新增字段不改旧字段语义，客户端按需读取。
 

@@ -340,3 +340,27 @@ fn events_and_notifications_land_together() {
         .unwrap();
     assert_eq!(claimed, 1);
 }
+#[test]
+fn agent_status_change_is_recorded_once_per_transition() {
+    let s = Sandbox::new("agent-status");
+    s.join("backend", "backend");
+    let code = new_task(&s, "backend", &["task", "create", "写迁移", "--role", "backend"]);
+
+    s.json("backend", &["task", "claim", code.as_str()]);
+    s.json("backend", &["task", "start", code.as_str()]);
+
+    let listed = s.json("backend", &["event", "list", "--type", "AGENT_STATUS_CHANGED"]);
+    let events = at(&listed, &["data", "events"]).as_array().unwrap();
+    assert_eq!(events.len(), 1, "claim 与 start 同为 working，只该记一次");
+
+    let payload = &events[0]["payload"];
+    assert_eq!(payload["from"], "idle");
+    assert_eq!(payload["to"], "working");
+
+    // submit 回到 idle：状态真的变了，才有第二条
+    s.json("backend", &["task", "submit", code.as_str()]);
+    let listed = s.json("backend", &["event", "list", "--type", "AGENT_STATUS_CHANGED"]);
+    let events = at(&listed, &["data", "events"]).as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1]["payload"]["to"], "idle");
+}
