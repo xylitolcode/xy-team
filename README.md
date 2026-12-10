@@ -164,13 +164,13 @@ curl -fsSL https://raw.githubusercontent.com/xylitolcode/xy-team/main/scripts/in
 指定版本、指定目录、离线包：
 
 ```powershell
-.\install.ps1 -Version 0.1.0 -InstallDir D:\tools\team
-.\install.ps1 -FromPath .\dist\team-v0.1.0-x86_64-pc-windows-msvc.zip -NoPath
+.\install.ps1 -Version 0.1.1 -InstallDir D:\tools\team
+.\install.ps1 -FromPath .\dist\team-v0.1.1-x86_64-pc-windows-msvc.zip -NoPath
 ```
 
 ```bash
-./install.sh --version 0.1.0 --install-dir ~/bin
-./install.sh --from ./dist/team-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+./install.sh --version 0.1.1 --install-dir ~/bin
+./install.sh --from ./dist/team-v0.1.1-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 安装脚本可重复执行，重复跑就是覆盖升级。默认落点：
@@ -187,7 +187,7 @@ curl -fsSL https://raw.githubusercontent.com/xylitolcode/xy-team/main/scripts/in
 ```bash
 cargo build --release --locked           # 本机
 pwsh scripts/package.ps1                 # 本机出包：dist/ + 校验和 + latest.json
-git tag v0.1.0 && git push origin v0.1.0 # CI 出四平台产物并挂到 Release
+git tag v0.1.1 && git push origin v0.1.1 # CI 出四平台产物并挂到 Release
 ```
 
 `team update` 有两个动作：`check` 看版本，`apply` 换二进制。
@@ -656,7 +656,7 @@ team gc --idempotency-days 7
 ## 8.13 版本与更新
 
 ```bash
-team --version                        # team 0.1.0 (protocol 1)
+team --version                        # team 0.1.1 (protocol 1)
 team update check                     # 本机：几份副本、各自版本
 team update check --online            # 加上远端 Release
 team update check --path D:\tools\team\team.exe
