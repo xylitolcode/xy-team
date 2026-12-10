@@ -352,6 +352,16 @@ pub enum TaskCmd {
     Complete { task: String },
     /// 取消任务
     Cancel { task: String },
+    /// 物理删除任务（清脏数据用；作废请用 cancel）
+    Delete {
+        task: String,
+        /// 必填，写进墓碑事件
+        #[arg(long)]
+        reason: String,
+        /// 连这条任务的事件一起物理删除（不可逆，且会破坏审计）
+        #[arg(long)]
+        purge_events: bool,
+    },
     /// 释放认领
     Release { task: String },
 

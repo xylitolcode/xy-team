@@ -120,6 +120,7 @@ fn is_mutating(cmd: &Command) -> bool {
                 | TaskCmd::Reject { .. }
                 | TaskCmd::Complete { .. }
                 | TaskCmd::Cancel { .. }
+                | TaskCmd::Delete { .. }
                 | TaskCmd::Release { .. }
                 | TaskCmd::Depend { .. }
                 | TaskCmd::Undepend { .. }
@@ -180,6 +181,7 @@ fn write_label(cmd: &Command) -> Option<&'static str> {
             TaskCmd::Reject { .. } => "task.reject",
             TaskCmd::Complete { .. } => "task.complete",
             TaskCmd::Cancel { .. } => "task.cancel",
+            TaskCmd::Delete { .. } => "task.delete",
             TaskCmd::Release { .. } => "task.release",
             TaskCmd::Depend { .. } => "task.depend",
             TaskCmd::Undepend { .. } => "task.undepend",
@@ -369,8 +371,8 @@ fn cmd_join(
     // 平台/角色可能在上面被补记过，重新读一次，别把旧值回给调用方
     let agent = agents::find_by_id(&tx, &agent.id)?.unwrap_or(agent);
 
-    identity::set_default_agent(&ctx.project_id, name)?;
-
+    // 这里不再写"本机默认身份"：同机多 agent 时，任何默认身份都会把别人的
+    // 写命令记到自己头上。身份由调用方每次显式声明。
     if action.starts_with("已注册") {
         events::append(
             &tx,
@@ -385,14 +387,16 @@ fn cmd_join(
 
     let token_file = identity::token_path(&ctx.project_id, name)?;
     let text = format!(
-        "Agent: {} ({})\n平台: {}\n状态: {}\n角色: {}\n凭证: {}\n{}",
+        "Agent: {} ({})\n平台: {}\n状态: {}\n角色: {}\n凭证: {}\n{}\n用法: team --agent {} <命令>  或  export TEAM_AGENT_ID={}",
         agent.name,
         agent.id,
         agent.platform.clone().unwrap_or_else(|| "-".to_string()),
         agent.status,
         agent.role.clone().unwrap_or_else(|| "-".to_string()),
         token_file.display(),
-        action
+        action,
+        agent.name,
+        agent.name
     );
 
     let data = json!({
@@ -574,13 +578,15 @@ fn cmd_render(cli: &Cli, check: bool, tasks_only: bool) -> Result<Report> {
 fn cmd_task(cli: &Cli, cmd: &TaskCmd) -> Result<Report> {
     let ctx = project_ctx(cli)?;
     let mut conn = open_db(&ctx)?;
-    let actor = authenticate(&conn, &ctx, cli)?;
+    // 读命令允许匿名（看整块看板、看单卡、看依赖）；写命令一律要求身份，缺了就拒
+    let identity = auth::authenticate_optional(&conn, &ctx.project_id, cli.agent.as_deref())?;
 
     match cmd {
         TaskCmd::Create { title, role, priority, description, acceptance } => {
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
             let task = tasks::create(
                 &mut conn,
-                &actor,
+                actor,
                 title,
                 role.as_deref(),
                 priority,
@@ -591,16 +597,23 @@ fn cmd_task(cli: &Cli, cmd: &TaskCmd) -> Result<Report> {
         }
         TaskCmd::List { status, mine, participating, role } => {
             if *participating {
-                let items = tasks::participating(&conn, &actor)?;
+                let actor = auth::require_identity(&identity, &ctx.project_id)?;
+                let items = tasks::participating(&conn, actor)?;
                 return Ok(task_list_report(&items));
             }
-            let assignee = if *mine { Some(actor.name.as_str()) } else { None };
-            let items = tasks::list(&conn, status.as_deref(), assignee, role.as_deref())?;
+            let assignee = if *mine {
+                Some(auth::require_identity(&identity, &ctx.project_id)?.name.clone())
+            } else {
+                None
+            };
+            let items =
+                tasks::list(&conn, status.as_deref(), assignee.as_deref(), role.as_deref())?;
             Ok(task_list_report(&items))
         }
         TaskCmd::Available => {
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
             let mut items = Vec::new();
-            for task in tasks::available_for(&conn, &actor)? {
+            for task in tasks::available_for(&conn, actor)? {
                 // hard 依赖没做完，先不算"可认领"，免得认领了干等
                 if deps::unsatisfied_hard(&conn, &task.id)? == 0 {
                     items.push(task);
@@ -613,59 +626,91 @@ fn cmd_task(cli: &Cli, cmd: &TaskCmd) -> Result<Report> {
             Ok(task_show_report(&conn, &t))
         }
         TaskCmd::Join { task, role } => {
-            let t = tasks::join_task(&mut conn, &actor, task, role.as_deref())?;
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let t = tasks::join_task(&mut conn, actor, task, role.as_deref())?;
             Ok(single_task_report(
                 format!("{} 已加入 {} 的协作", actor.display(), t.code),
                 &t,
             ))
         }
         TaskCmd::Leave { task, member } => {
-            let t = tasks::leave_task(&mut conn, &actor, task, member.as_deref())?;
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let t = tasks::leave_task(&mut conn, actor, task, member.as_deref())?;
             let who = member.clone().unwrap_or_else(|| actor.name.clone());
             Ok(single_task_report(format!("{who} 已退出 {}", t.code), &t))
         }
         TaskCmd::Claim { task } => {
-            let t = tasks::apply(&mut conn, &actor, task, Op::Claim, None)?;
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let t = tasks::apply(&mut conn, actor, task, Op::Claim, None)?;
             Ok(single_task_report(format!("{} 已认领 {}", actor.name, t.code), &t))
         }
         TaskCmd::Assign { task, to } => {
-            let t = tasks::assign(&mut conn, &actor, task, to)?;
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let t = tasks::assign(&mut conn, actor, task, to)?;
             Ok(single_task_report(format!("{} 已指派给 {}", t.code, to), &t))
         }
         TaskCmd::Start { task } => {
-            let t = tasks::apply(&mut conn, &actor, task, Op::Start, None)?;
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let t = tasks::apply(&mut conn, actor, task, Op::Start, None)?;
             Ok(single_task_report(format!("{} 开始执行 {}", actor.name, t.code), &t))
         }
         TaskCmd::Block { task, reason } => {
-            let t = tasks::apply(&mut conn, &actor, task, Op::Block, Some(reason))?;
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let t = tasks::apply(&mut conn, actor, task, Op::Block, Some(reason))?;
             Ok(single_task_report(format!("{} 已阻塞 {}", t.code, t.title), &t))
         }
         TaskCmd::Submit { task } => {
-            let t = tasks::apply(&mut conn, &actor, task, Op::Submit, None)?;
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let t = tasks::apply(&mut conn, actor, task, Op::Submit, None)?;
             Ok(single_task_report(format!("{} 已提交 {}", actor.name, t.code), &t))
         }
         TaskCmd::Review { task } => {
-            let t = tasks::apply(&mut conn, &actor, task, Op::Review, None)?;
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let t = tasks::apply(&mut conn, actor, task, Op::Review, None)?;
             Ok(single_task_report(format!("{} 进入审核", t.code), &t))
         }
         TaskCmd::Reject { task, reason } => {
-            let t = tasks::apply(&mut conn, &actor, task, Op::Reject, Some(reason))?;
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let t = tasks::apply(&mut conn, actor, task, Op::Reject, Some(reason))?;
             Ok(single_task_report(format!("{} 被打回", t.code), &t))
         }
         TaskCmd::Complete { task } => {
-            let t = tasks::apply(&mut conn, &actor, task, Op::Complete, None)?;
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let t = tasks::apply(&mut conn, actor, task, Op::Complete, None)?;
             Ok(single_task_report(format!("{} 已完成", t.code), &t))
         }
         TaskCmd::Cancel { task } => {
-            let t = tasks::apply(&mut conn, &actor, task, Op::Cancel, None)?;
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let t = tasks::apply(&mut conn, actor, task, Op::Cancel, None)?;
             Ok(single_task_report(format!("{} 已取消", t.code), &t))
         }
+        TaskCmd::Delete { task, reason, purge_events } => {
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let gone = tasks::delete(&mut conn, actor, task, reason, *purge_events)?;
+            let tail = if gone.purged_events > 0 {
+                format!("，连同 {} 条事件一起物理删除", gone.purged_events)
+            } else {
+                "，原事件保留并补一条墓碑".to_string()
+            };
+            let text = format!(
+                "已删除 {} · {}\n状态 {} · 创建者 {} · 负责人 {}{}",
+                gone.code,
+                gone.title,
+                gone.status,
+                gone.created_by_name.clone().unwrap_or_else(|| "-".to_string()),
+                gone.assignee_name.clone().unwrap_or_else(|| "待认领".to_string()),
+                tail
+            );
+            Ok(Report { text, data: json!({ "deleted_task": gone }) })
+        }
         TaskCmd::Release { task } => {
-            let t = tasks::apply(&mut conn, &actor, task, Op::Release, None)?;
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let t = tasks::apply(&mut conn, actor, task, Op::Release, None)?;
             Ok(single_task_report(format!("{} 已释放回待认领", t.code), &t))
         }
         TaskCmd::Depend { task, depends_on, dep_type } => {
-            let dep = deps::depend(&mut conn, &actor, task, depends_on, dep_type)?;
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let dep = deps::depend(&mut conn, actor, task, depends_on, dep_type)?;
             let text = format!(
                 "{} 依赖 {}（{}）· 上游状态 {}",
                 dep.task_code, dep.depends_on_code, dep.dependency_type, dep.depends_on_status
@@ -673,7 +718,8 @@ fn cmd_task(cli: &Cli, cmd: &TaskCmd) -> Result<Report> {
             Ok(Report { text, data: json!({ "dependency": dep }) })
         }
         TaskCmd::Undepend { task, depends_on } => {
-            let text = deps::undepend(&mut conn, &actor, task, depends_on)?;
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let text = deps::undepend(&mut conn, actor, task, depends_on)?;
             Ok(Report { text: text.clone(), data: json!({ "result": text }) })
         }
         TaskCmd::Deps { task } => {

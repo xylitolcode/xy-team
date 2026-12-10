@@ -7,13 +7,29 @@ use rusqlite::{params, Connection};
 ///
 /// 凭证来源优先级：
 /// 1. `TEAM_TOKEN` 环境变量 —— 由调度器逐个进程注入，Agent 拿不到别人的
-/// 2. `--agent` / `TEAM_AGENT_ID` / 本机默认身份 选中的凭证文件
+/// 2. `--agent` / `TEAM_AGENT_ID` 选中的凭证文件
+///
+/// 没有第三级回落。身份不能从本机共享状态里猜——多个 agent 软件同机同目录时，
+/// 猜错的后果是别人的写命令静默记到你头上。
 pub fn authenticate(conn: &Connection, project_id: &str, explicit: Option<&str>) -> Result<Agent> {
+    authenticate_optional(conn, project_id, explicit)?
+        .ok_or_else(|| missing_identity(project_id))
+}
+
+/// 只读命令用：解析不到身份时返回 None，而不是报错
+pub fn authenticate_optional(
+    conn: &Connection,
+    project_id: &str,
+    explicit: Option<&str>,
+) -> Result<Option<Agent>> {
     if let Some(token) = env_token() {
-        return authenticate_by_token(conn, &token);
+        return authenticate_by_token(conn, &token).map(Some);
     }
 
-    let name = identity::resolve_name(explicit, project_id)?;
+    let name = match identity::resolve_name(explicit, project_id)? {
+        Some(name) => name,
+        None => return Ok(None),
+    };
 
     let agent = agents::find_by_name(conn, &name)?.ok_or_else(|| {
         AppError::new(
@@ -46,7 +62,31 @@ pub fn authenticate(conn: &Connection, project_id: &str, explicit: Option<&str>)
     }
 
     agents::touch(conn, &agent.id)?;
-    Ok(agent)
+    Ok(Some(agent))
+}
+
+/// 写命令的入口：没身份就直接拒绝，不做任何猜测
+pub fn require_identity<'a>(identity: &'a Option<Agent>, project_id: &str) -> Result<&'a Agent> {
+    identity
+        .as_ref()
+        .ok_or_else(|| missing_identity(project_id))
+}
+
+fn missing_identity(project_id: &str) -> AppError {
+    let known = identity::local_agents(project_id);
+    let hint = if known.is_empty() {
+        "本机还没有 join 过任何身份，先 team join --name <名字>".to_string()
+    } else {
+        format!("本机已 join：{}", known.join("、"))
+    };
+    AppError::new(
+        ErrorCode::AuthFailed,
+        format!(
+            "未解析到身份：这条命令会写账本，必须说明自己是谁。\
+             用 --agent <名字>，或在环境里 export TEAM_AGENT_ID=<名字>（{}）",
+            hint
+        ),
+    )
 }
 
 /// 审核类动作的权限：任务创建者，或具备 reviewer / human / lead 角色

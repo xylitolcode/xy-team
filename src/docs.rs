@@ -455,8 +455,16 @@ fn readme_markdown(project: &str, schema: u32) -> String {
 类 Unix 是 `~/.local/share/agent-team/credentials/...`，权限 0600）。项目里不含任何明文 token，
 所以别人加入必须自己 `team join` 一次。
 
-身份解析顺序：`TEAM_TOKEN` 环境变量 > `--agent` / `TEAM_AGENT_ID` > 本机默认身份。
-最终身份以 token 哈希为准，名字只是用来找凭证的。
+身份解析顺序：`TEAM_TOKEN` 环境变量 > `--agent` / `TEAM_AGENT_ID`。**没有本机默认身份**。
+身份必须由调用方声明：同一台机器上跑着多个 agent 软件、共用同一个项目目录时，
+任何"默认身份"都会把别人的写命令静默记到你头上。没声明身份时，读命令照常、
+写命令直接报 `AUTH_FAILED`，不会猜。
+
+所以每个 agent 启动时带上自己的名字，一次配好整条进程树都继承：
+
+```
+export TEAM_AGENT_ID=老金      # 或每条命令 team --agent 老金 ...
+```
 
 ## 任务的状态机
 
@@ -473,6 +481,10 @@ available/claimed  --assign--> claimed         任意未终结状态 --cancel-->
 - 认领要角色对得上（任务有 `role` 就必须同角色）。`claim` 是原子的，抢输了会报 `TASK_ALREADY_CLAIMED`，换个任务继续。
 - 负责人才能 `start` / `block` / `submit`。审核权限归：任务创建者，或 `human` / `reviewer` / `lead` 角色。
 - 有 hard 依赖没做完的任务不会出现在 `task available` 里，别硬抢。
+- `team task cancel TASK-00X` 是作废：状态变 `cancelled`，卡和事件都留着。
+  `team task delete TASK-00X --reason "..."` 才是物理删掉整张卡（清脏数据用），
+  默认补一条带快照的 `TASK_DELETED` 墓碑；加 `--purge-events` 才会连同这条任务的事件一起删除，
+  那个开关会临时摘掉事件表的 append-only 触发器，只在真的需要重来一次时用。
 
 ## 参与者：任务可以有人一起干
 

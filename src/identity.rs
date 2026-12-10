@@ -65,10 +65,6 @@ pub fn token_path(project_id: &str, agent_name: &str) -> Result<PathBuf> {
     Ok(credentials_root(project_id)?.join(format!("{agent_name}.token")))
 }
 
-fn default_pointer_path(project_id: &str) -> Result<PathBuf> {
-    Ok(credentials_root(project_id)?.join("default"))
-}
-
 /// 32 字节随机数 → 64 位十六进制
 pub fn new_token() -> String {
     let a = uuid::Uuid::new_v4().simple().to_string();
@@ -114,41 +110,44 @@ pub fn has_token(project_id: &str, agent_name: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub fn set_default_agent(project_id: &str, agent_name: &str) -> Result<()> {
-    let path = default_pointer_path(project_id)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+/// 本机已经 join 过的身份名单（凭证文件就是名单），只用于报错提示
+pub fn local_agents(project_id: &str) -> Vec<String> {
+    let root = match credentials_root(project_id) {
+        Ok(path) => path,
+        Err(_) => return Vec::new(),
+    };
+    let mut names = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("token") {
+                continue;
+            }
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                names.push(stem.to_string());
+            }
+        }
     }
-    std::fs::write(&path, agent_name)?;
-    Ok(())
+    names.sort();
+    names
 }
 
-pub fn default_agent(project_id: &str) -> Option<String> {
-    let path = default_pointer_path(project_id).ok()?;
-    let raw = std::fs::read_to_string(path).ok()?;
-    let name = raw.trim().to_string();
-    if name.is_empty() {
-        None
-    } else {
-        Some(name)
-    }
-}
-
-/// --agent > TEAM_AGENT_ID > 本地默认身份
-/// 注意：这三者只决定"读哪份凭证"，身份以 token 校验结果为准
-pub fn resolve_name(explicit: Option<&str>, project_id: &str) -> Result<String> {
-    let name = explicit
+/// `--agent` > `TEAM_AGENT_ID`，没有第三级回落。
+///
+/// 身份必须由调用方声明：多个 agent 软件共用一台机器、一个项目目录时，
+/// 任何"本机默认身份"都会把 A 的写命令记到 B 头上，而且不报错。
+/// 这里宁可返回 None 让上层拒绝执行，也不从共享状态里猜。
+pub fn resolve_name(explicit: Option<&str>, _project_id: &str) -> Result<Option<String>> {
+    let candidate = explicit
         .map(str::to_string)
-        .or_else(|| std::env::var("TEAM_AGENT_ID").ok().filter(|s| !s.trim().is_empty()))
-        .or_else(|| default_agent(project_id))
-        .ok_or_else(|| {
-            AppError::new(
-                ErrorCode::AuthFailed,
-                "未解析到身份：请用 --agent <name>、TEAM_AGENT_ID 或先 join 一次以设置默认身份",
-            )
-        })?;
-    validate_name(&name)?;
-    Ok(name)
+        .or_else(|| std::env::var("TEAM_AGENT_ID").ok().filter(|s| !s.trim().is_empty()));
+    match candidate {
+        Some(name) => {
+            validate_name(&name)?;
+            Ok(Some(name.trim().to_string()))
+        }
+        None => Ok(None),
+    }
 }
 
 #[cfg(unix)]

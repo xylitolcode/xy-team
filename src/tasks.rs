@@ -753,3 +753,105 @@ pub fn leave_task(
     tx.commit()?;
     Ok(updated)
 }
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DeletedTask {
+    pub code: String,
+    pub title: String,
+    pub status: String,
+    pub created_by_name: Option<String>,
+    pub assignee_name: Option<String>,
+    pub purged_events: i64,
+}
+
+/// 物理删除一张任务卡。给脏数据用：cancel 只是把状态推到 cancelled，卡和事件都还在。
+///
+/// 默认保留事件，只补一条 TASK_DELETED 墓碑（带完整快照），事后能查出谁在什么时候删了什么。
+/// `purge_events` 会连这条实体的事件一起物理删除——那是唯一允许动 event 表的入口，
+/// 必须显式开启，且在同一个事务里临时摘掉 append-only 触发器。
+pub fn delete(
+    conn: &mut Connection,
+    actor: &Agent,
+    reference: &str,
+    reason: &str,
+    purge_events: bool,
+) -> Result<DeletedTask> {
+    if reason.trim().is_empty() {
+        return Err(AppError::new(
+            ErrorCode::Usage,
+            "delete 需要 --reason 说明为什么要删（墓碑事件要留原因）",
+        ));
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get(&tx, reference)?;
+
+    if !can_review(actor, &task.created_by) {
+        return Err(AppError::new(
+            ErrorCode::PermissionDenied,
+            "只有任务创建者或 human / reviewer / lead 可以删除任务",
+        ));
+    }
+
+    let created_by_name: Option<String> = tx
+        .query_row(
+            "SELECT name FROM agents WHERE id = ?1",
+            params![task.created_by],
+            |r| r.get(0),
+        )
+        .optional()?;
+
+    let mut purged_events = 0i64;
+    if purge_events {
+        purged_events = tx.query_row(
+            "SELECT COUNT(*) FROM events WHERE entity_id = ?1",
+            params![task.id],
+            |r| r.get(0),
+        )?;
+        tx.execute("DROP TRIGGER IF EXISTS events_no_delete", [])?;
+        tx.execute("DELETE FROM events WHERE entity_id = ?1", params![task.id])?;
+        tx.execute_batch(
+            "CREATE TRIGGER events_no_delete BEFORE DELETE ON events
+             BEGIN
+                 SELECT RAISE(ABORT, 'events is append-only');
+             END;",
+        )?;
+    }
+
+    // 子表交给外键：依赖/参与者 CASCADE，消息与子任务置空
+    let changed = tx.execute("DELETE FROM tasks WHERE id = ?1", params![task.id])?;
+    if changed != 1 {
+        return Err(AppError::new(
+            ErrorCode::TaskNotFound,
+            format!("任务 {} 在删除时已不存在", task.code),
+        ));
+    }
+
+    events::append(
+        &tx,
+        "TASK_DELETED",
+        &actor.id,
+        "task",
+        &task.id,
+        json!({
+            "code": task.code,
+            "title": task.title,
+            "status": task.status,
+            "created_by": created_by_name,
+            "assignee": task.assignee_name,
+            "reason": reason.trim(),
+            "purged_events": purged_events,
+        }),
+    )?;
+
+    tx.commit()?;
+
+    Ok(DeletedTask {
+        code: task.code,
+        title: task.title,
+        status: task.status,
+        created_by_name,
+        assignee_name: task.assignee_name,
+        purged_events,
+    })
+}
