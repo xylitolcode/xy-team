@@ -30,10 +30,10 @@ jobs:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             ext: tar.gz
-          # Apple Silicon 也能跑这个（Rosetta 2）。原生 arm64 由
-          # release-macos-arm64.yml 单独补，macOS runner 排队不稳，不挡主流程。
-          - os: macos-13
-            target: x86_64-apple-darwin
+          # Intel Mac 能跑 arm64 包吗？不能。x64 包由 release-macos-x64.yml
+          # 单独补（macos-13 排队不稳），主流程只保证 Apple Silicon 原生。
+          - os: macos-14
+            target: aarch64-apple-darwin
             ext: tar.gz
     runs-on: ${{ matrix.os }}
     steps:
