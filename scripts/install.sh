@@ -118,7 +118,17 @@ chmod 755 "$dest.tmp"
 mv -f "$dest.tmp" "$dest"   # 原子替换，正在运行的旧进程不受影响
 say "安装到 $dest"
 
-# ---- 6. PATH
+# ---- 6. 清单落到安装目录，team update check 就近就能读到
+manifest_src="$(dirname "$pkg")/latest.json"
+if [ -f "$manifest_src" ]; then
+  cp "$manifest_src" "$INSTALL_DIR/latest.json" && say "清单 latest.json 已就位"
+elif [ -z "$FROM_PATH" ] && download "$base/latest.json" "$INSTALL_DIR/latest.json" 2>/dev/null; then
+  say "清单 latest.json 已就位"
+else
+  say "清单没取到，不影响使用（update check 会退化成只报本机版本）"
+fi
+
+# ---- 7. PATH
 if [ "$NO_PATH" -eq 0 ]; then
   case ":${PATH}:" in
     *":$INSTALL_DIR:"*) : ;;
@@ -133,7 +143,7 @@ if [ "$NO_PATH" -eq 0 ]; then
   esac
 fi
 
-# ---- 7. 自检
+# ---- 8. 自检
 ver=$("$dest" --version) || die "装完跑不起来"
 say "自检 $ver"
 printf '完成。下一步：在项目目录里跑 team init\n'

@@ -121,7 +121,21 @@ try {
         Say "安装到 $dest"
     }
 
-    # ---- 5. PATH
+    # ---- 5. 清单落到安装目录，team update check 就近就能读到
+    try {
+        $localManifest = if ($pkg) { Join-Path (Split-Path -Parent $pkg) 'latest.json' } else { Join-Path (Split-Path -Parent $extracted) 'latest.json' }
+        if ($pkg -and (Test-Path -LiteralPath $localManifest)) {
+            Copy-Item -LiteralPath $localManifest -Destination (Join-Path $InstallDir 'latest.json') -Force
+        } elseif ($Version) {
+            Invoke-WebRequest -Uri "https://github.com/$Repo/releases/download/v$Version/latest.json" `
+                -OutFile (Join-Path $InstallDir 'latest.json') -UseBasicParsing -TimeoutSec 30
+        }
+        Say "清单 latest.json 已就位"
+    } catch {
+        Say "清单没取到，不影响使用（update check 会退化成只报本机版本）"
+    }
+
+    # ---- 6. PATH
     if (-not $NoPath) {
         $userPath = [Environment]::GetEnvironmentVariable('PATH', 'User')
         $parts = @()
@@ -136,7 +150,7 @@ try {
         }
     }
 
-    # ---- 6. 自检
+    # ---- 7. 自检
     $ver = & $dest --version
     if ($LASTEXITCODE -ne 0) { Fail "装完跑不起来，退出码 $LASTEXITCODE" }
     Say "自检 $ver"
