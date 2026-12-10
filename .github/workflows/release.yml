@@ -1,6 +1,7 @@
 name: release
 
-# 打 tag（v0.1.0）即出全套产物：四个平台的二进制 + .sha256 + latest.json
+# 打 tag（v0.1.0）即出全套产物：各平台二进制 + .sha256 + latest.json
+# 也支持从 main 手动跑（给 tag 名），用于补发或换机重出。
 on:
   push:
     tags: ['v*']
@@ -12,6 +13,9 @@ on:
 
 permissions:
   contents: write
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   build:
@@ -26,15 +30,16 @@ jobs:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             ext: tar.gz
+          # Apple Silicon 也能跑这个（Rosetta 2）。原生 arm64 由
+          # release-macos-arm64.yml 单独补，macOS runner 排队不稳，不挡主流程。
           - os: macos-13
             target: x86_64-apple-darwin
-            ext: tar.gz
-          - os: macos-14
-            target: aarch64-apple-darwin
             ext: tar.gz
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -48,7 +53,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${TAG#v}"
           NAME="team-v${VERSION}-${{ matrix.target }}"
           mkdir -p "dist/${NAME}"
           BIN="target/${{ matrix.target }}/release/team"
@@ -89,11 +94,24 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: ${{ inputs.tag || github.ref_name }}
+          target_commitish: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist/*.zip
+            dist/*.tar.gz
+            dist/*.sha256
+
       - name: latest.json
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${TAG#v}"
           REPO="${GITHUB_REPOSITORY}"
           cd dist
           {
@@ -120,14 +138,4 @@ jobs:
             printf '\n  ]\n}\n'
           } > latest.json
           cat latest.json
-
-      - uses: softprops/action-gh-release@v2
-        with:
-          name: v${{ github.ref_name }}
-          tag_name: ${{ github.ref_name }}
-          generate_release_notes: true
-          files: |
-            dist/*.zip
-            dist/*.tar.gz
-            dist/*.sha256
-            dist/latest.json
+          gh release upload "$TAG" latest.json --clobber

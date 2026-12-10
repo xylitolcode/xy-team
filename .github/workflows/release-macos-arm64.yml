@@ -1,0 +1,54 @@
+name: release-macos-arm64
+
+# 苹果原生 arm64 单独出：macOS runner 排队时长不稳定，不放在主发版流程里挡路。
+# 打了 tag 之后手动跑一次，会补进对应的 Release 并刷新 latest.json。
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '已存在的 tag，如 v0.1.0'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+
+      - name: build
+        run: cargo build --release --locked --target aarch64-apple-darwin
+
+      - name: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${{ inputs.tag }}"; VERSION="${VERSION#v}"
+          NAME="team-v${VERSION}-aarch64-apple-darwin"
+          mkdir -p "dist/${NAME}"
+          cp target/aarch64-apple-darwin/release/team "dist/${NAME}/"
+          cp README.md LICENSE "dist/${NAME}/" 2>/dev/null || true
+          cp -r scripts "dist/${NAME}/" 2>/dev/null || true
+          cd dist
+          tar -czf "${NAME}.tar.gz" "${NAME}"
+          sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256"
+          cat "${NAME}.tar.gz.sha256"
+
+      - name: publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ inputs.tag }}"; VERSION="${VERSION#v}"
+          gh release upload "${{ inputs.tag }}" dist/*.tar.gz dist/*.sha256 --clobber
