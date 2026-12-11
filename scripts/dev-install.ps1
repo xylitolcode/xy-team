@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     本地开发用：编译并把 target\release\team.exe 直接换到安装目录。

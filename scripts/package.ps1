@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     打 release 包：编译 release、压缩、生成 .sha256 和 latest.json。

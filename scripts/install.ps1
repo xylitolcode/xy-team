@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     安装 team（Windows）。可从 GitHub Releases 下载，也可从本地包安装。
