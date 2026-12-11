@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const EXPECTED_TABLES: &[&str] = &[
     "agent_event_cursors",
+    "agent_tail_cursors",
     "agents",
     "counters",
     "decisions",

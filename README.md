@@ -486,6 +486,18 @@ pit_title_chars = 60
 超限直接拒绝并告诉调用方要砍多少字（`USAGE_ERROR`，details 带 `chars` 与 `limit`）。
 理由很实际：坑是路标，不是存档；不限字的话，第一个往里倒调试日志的人就把整块板废了。
 
+## 4.14 agent_tail_cursors（schema v5 新增）
+
+命令尾巴的游标：**这条命令之前的通知已经带给过我了**。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| agent_id | TEXT | 主键，外键到 `agents` |
+| last_event_id | INTEGER | 尾巴已经带到的事件序号 |
+| updated_at | INTEGER | 更新时间 |
+
+与 `agent_event_cursors`（`wait` 用的）分开是刻意的：两者语义不同，共用一份会被对方悄悄吃掉事件。`wait` 是"我要阻塞等那一条"，尾巴是"搭车看一眼"。
+
 ---
 
 # 5. 身份与权限
@@ -862,14 +874,39 @@ team pit reopen PIT-001
 
 ```bash
 team wait --timeout 300s
-team wait --from agent-001 --timeout 300s
+team wait --from 老金 --timeout 300s             # 名字或 id 都收（曾经只比 id，传名字永远超时）
 team wait --task TASK-001 --timeout 300s
 team wait --event TASK_SUBMITTED --timeout 300s
 team wait --interval 2s --timeout 600s
 team wait --from-cursor 120 --timeout 60s       # 从指定事件序号之后开始
+team wait --task TASK-001 --follow              # 一直跟着打，Ctrl-C 结束
 ```
 
-## 9.2 流程
+每行输出是人话，不是事件名 + UUID 片段：
+
+```
+#12  老金 · TASK-003 in_progress → submitted · 提交 · 3s 前
+#13  阿毛 · MSG-004 → 老金 「接口字段」 · 新消息 · 8s 前
+```
+
+`--follow` 期间每轮 `--timeout` 到期只当作"这一轮没人说话"，继续等，不退出；Ctrl-C 结束并回报共输出多少条。跟随模式只能用于文本输出。
+
+## 9.2 命令尾巴（被动接收）
+
+Agent 不会专门去翻收件箱，但每条命令的输出都会看。所以任何命令成功执行后，**文本输出末尾自动附带"这段时间发给我的新事"**：
+
+```text
+📬 新通知
+  #6  老金 · MSG-002 → 阿毛 「字段命名」 · 新消息 · 2s 前
+  还有 3 条，team inbox 看全
+```
+
+- 游标存在 `agent_tail_cursors`，与 `wait` 的 `agent_event_cursors` **分开**：尾巴推进不会把 `wait` 该等的事件吞掉。
+- 最多展示 5 条，超出的给计数；`--format json` 不挂尾巴（结构化输出保持干净）。
+- `inbox` / `wait` / `event list` / `msg list` 不挂——它们本身就是通知。
+- 尾巴失败不影响主命令（附加价值，不是主线）。
+
+## 9.3 流程
 
 ```text
 读取游标 last_event_id
@@ -885,7 +922,7 @@ sleep(interval，默认 1s)
 检查超时 / Ctrl+C ──> 超时退出码 2，Ctrl+C 退出码 130
 ```
 
-## 9.3 实现约束
+## 9.4 实现约束
 
 1. 每次轮询使用**新的只读连接**（`SQLITE_OPEN_READ_ONLY`），不复用长连接。WAL 下读者不阻塞写者，长时间 wait 不会拖住其他人的认领与提交。
 2. 默认间隔 1 秒，可配。
@@ -894,7 +931,7 @@ sleep(interval，默认 1s)
 5. **不自动 ack、不自动消费、不删除事件。**读到不等于确认，这是可靠性的分界线。
 6. 进程被 `kill -9` 也不产生副作用，重启后从游标继续读。
 
-## 9.4 边界
+## 9.5 边界
 
 `wait` 只负责等待和返回事件，不启动其他 Agent、不调用模型、不执行任务、不改代码。收到事件后做什么由 Agent 自己决定。
 

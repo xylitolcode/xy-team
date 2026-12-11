@@ -12,6 +12,7 @@ mod identity;
 mod idem;
 mod messages;
 mod milestones;
+mod notices;
 mod pits;
 mod project;
 mod snapshot;
@@ -276,7 +277,65 @@ fn run(cli: &Cli) -> Result<Report> {
             let _ = docs::render(&root);
         }
     }
-    outcome
+    // 成功的命令顺手把"我还没见过的通知"挂在末尾：Agent 不用专门去翻收件箱
+    match outcome {
+        Ok(report) => Ok(with_notice_tail(cli, report)),
+        Err(err) => Err(err),
+    }
+}
+
+/// 这些命令自己就是通知，再挂尾巴等于重复念
+fn skip_notice_tail(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::Inbox
+            | Command::Wait { .. }
+            | Command::Event { .. }
+            | Command::Init { .. }
+            | Command::Join { .. }
+            | Command::Render { .. }
+            | Command::Export { .. }
+            | Command::Import { .. }
+            | Command::Update { .. }
+            | Command::Access
+            | Command::Schema
+            | Command::Agents
+            | Command::Gc { .. }
+            | Command::Msg { cmd: MsgCmd::List { .. } }
+    )
+}
+
+/// 在报告末尾追加未读通知。失败不影响主命令——尾巴是附加价值，不是主线
+fn with_notice_tail(cli: &Cli, report: Report) -> Report {
+    if cli.format != Format::Text || skip_notice_tail(&cli.command) {
+        return report;
+    }
+    let Ok(ctx) = project_ctx(cli) else {
+        return report;
+    };
+    let Ok(conn) = open_db(&ctx) else {
+        return report;
+    };
+    let Ok(Some(actor)) = auth::authenticate_optional(&conn, &ctx.project_id, cli.agent.as_deref())
+    else {
+        return report;
+    };
+
+    let lines = notices::take(&conn, &actor.id, 5).unwrap_or_default();
+    if lines.is_empty() {
+        return report;
+    }
+    let backlog = notices::backlog(&conn, &actor.id).unwrap_or(0);
+
+    let mut text = report.text;
+    text.push_str("\n\n📬 新通知");
+    for line in &lines {
+        text.push_str(&format!("\n  {line}"));
+    }
+    if backlog > 0 {
+        text.push_str(&format!("\n  还有 {backlog} 条，team inbox 看全"));
+    }
+    Report { text, data: report.data }
 }
 
 /// 会不会改业务数据。查询、导出、更新二进制都不算。
@@ -440,7 +499,7 @@ fn dispatch(cli: &Cli) -> Result<Report> {
         Command::Decision { cmd } => cmd_decision(cli, cmd),
         Command::Gc { idempotency_days } => cmd_gc(cli, *idempotency_days),
         Command::Update { cmd } => cmd_update(cmd),
-        Command::Wait { timeout, interval, from, task, event_type, from_cursor } => cmd_wait(
+        Command::Wait { timeout, interval, from, task, event_type, from_cursor, follow } => cmd_wait(
             cli,
             timeout,
             interval,
@@ -448,6 +507,7 @@ fn dispatch(cli: &Cli) -> Result<Report> {
             task.as_deref(),
             event_type.as_deref(),
             *from_cursor,
+            *follow,
         ),
     }
 }
@@ -1943,7 +2003,11 @@ fn cmd_event(cli: &Cli, cmd: &EventCmd) -> Result<Report> {
                     data: json!({"events": [], "cursor": cursor}),
                 });
             }
-            let text = items.iter().map(wait::event_line).collect::<Vec<_>>().join("\n");
+            let text = items
+                .iter()
+                .map(|event| wait::describe(&conn, event))
+                .collect::<Vec<_>>()
+                .join("\n");
             let tail = match &identity {
                 Some(_) => format!("\n\n我的游标: #{cursor}"),
                 None => "\n\n（未带身份，不给游标）".to_string(),
@@ -1964,7 +2028,15 @@ fn cmd_wait(
     task: Option<&str>,
     event_type: Option<&str>,
     from_cursor: Option<i64>,
+    follow: bool,
 ) -> Result<Report> {
+    if follow && cli.format == Format::Json {
+        return Err(AppError::new(
+            ErrorCode::Usage,
+            "--follow 是一条一条往外打，只支持文本输出；要 JSON 就一次等一条",
+        ));
+    }
+
     let ctx = project_ctx(cli)?;
     let conn = open_db(&ctx)?;
     let actor = authenticate(&conn, &ctx, cli)?;
@@ -1972,8 +2044,25 @@ fn cmd_wait(
     let timeout = parse_duration(timeout)?;
     let interval = parse_duration(interval)?;
 
+    // --from 以前直接把名字塞进 SQL 跟 from_agent(UUID) 比，永远匹配不上。
+    // 名字、UUID 都收，先翻译成 id 再查。
+    let from_id = match from {
+        Some(raw) => Some(match agents::find_by_name(&conn, raw)? {
+            Some(agent) => agent.id,
+            None => {
+                let by_id: Option<String> = conn
+                    .query_row("SELECT id FROM agents WHERE id = ?1", [raw], |r| r.get(0))
+                    .ok();
+                by_id.ok_or_else(|| {
+                    AppError::new(ErrorCode::AgentNotFound, format!("Agent {raw} 不存在"))
+                })?
+            }
+        }),
+        None => None,
+    };
+
     let filter = wait::Filter {
-        from: from.map(|s| s.to_string()),
+        from: from_id,
         task_id: match task {
             Some(reference) => Some(tasks::get(&conn, reference)?.id),
             None => None,
@@ -1987,18 +2076,37 @@ fn cmd_wait(
     };
     drop(conn);
 
-    let outcome = wait::wait(
-        &project::db_path(&ctx.root),
-        &actor.id,
-        cursor,
-        &filter,
-        timeout,
-        interval,
-    )?;
+    let db_path = project::db_path(&ctx.root);
 
+    // 跟随模式：来一条打一条，直到 Ctrl-C。超时不算失败，只是这一轮没人说话。
+    if follow {
+        let mut cursor = cursor;
+        let mut count = 0usize;
+        loop {
+            match wait::wait(&db_path, &actor.id, cursor, &filter, timeout, interval) {
+                Ok(outcome) => {
+                    let conn = db::open_readonly(&db_path)?;
+                    println!("{}", wait::describe(&conn, &outcome.event));
+                    count += 1;
+                    cursor = outcome.cursor;
+                }
+                Err(err) if err.code == ErrorCode::Timeout => continue,
+                Err(err) if err.code == ErrorCode::Interrupted => break,
+                Err(err) => return Err(err),
+            }
+        }
+        return Ok(Report {
+            text: format!("已停止跟随，共输出 {count} 条事件"),
+            data: json!({"events": count, "cursor": cursor}),
+        });
+    }
+
+    let outcome = wait::wait(&db_path, &actor.id, cursor, &filter, timeout, interval)?;
+
+    let conn = db::open_readonly(&db_path)?;
     let text = format!(
         "{}\n游标推进: {} → {}",
-        wait::event_line(&outcome.event),
+        wait::describe(&conn, &outcome.event),
         cursor,
         outcome.cursor
     );

@@ -8,6 +8,7 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (2, include_str!("../../migrations/0002_decision_code.sql")),
     (3, include_str!("../../migrations/0003_participants.sql")),
     (4, include_str!("../../migrations/0004_milestone_pit.sql")),
+    (5, include_str!("../../migrations/0005_tail_cursor.sql")),
 ];
 
 #[derive(Debug, Clone)]

@@ -19,6 +19,7 @@ pub const TABLES: &[&str] = &[
     "events",
     "notifications",
     "agent_event_cursors",
+    "agent_tail_cursors",
     "idempotency",
 ];
 

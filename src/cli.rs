@@ -186,7 +186,7 @@ pub enum Command {
         /// 轮询间隔
         #[arg(long, default_value = "1s", value_name = "DURATION")]
         interval: String,
-        /// 只等指定 Agent 发给我的消息
+        /// 只等指定 Agent（名字或 id）发给我的消息
         #[arg(long, value_name = "NAME")]
         from: Option<String>,
         /// 只等与指定任务相关的事件
@@ -195,6 +195,9 @@ pub enum Command {
         /// 只等指定类型的事件
         #[arg(long = "event", value_name = "TYPE")]
         event_type: Option<String>,
+        /// 一直跟着跑，来一条打一条（Ctrl-C 结束），不退出
+        #[arg(long)]
+        follow: bool,
         /// 从指定事件序号之后开始（默认读本机游标）
         #[arg(long, value_name = "N")]
         from_cursor: Option<i64>,

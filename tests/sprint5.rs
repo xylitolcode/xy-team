@@ -117,7 +117,7 @@ fn export_writes_full_snapshot() {
     let v: Value = serde_json::from_str(&raw).unwrap();
 
     assert_eq!(v["protocol_version"].as_str().unwrap(), "1");
-    assert_eq!(v["schema_version"].as_u64().unwrap(), 4);
+    assert_eq!(v["schema_version"].as_u64().unwrap(), 5);
     assert_eq!(count(&v, "agents"), 3);
     assert_eq!(count(&v, "tasks"), 2);
     assert_eq!(count(&v, "task_participants"), 0);
