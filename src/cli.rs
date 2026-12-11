@@ -278,6 +278,8 @@ pub enum MsgCmd {
         #[arg(long)]
         task: Option<String>,
     },
+    /// 查看单条消息全文（正文、关联任务、状态）
+    Show { msg: String },
     /// 回复某条消息
     Reply {
         /// 消息编号，如 MSG-001
@@ -348,7 +350,11 @@ pub enum TaskCmd {
     /// 看任务的子树（父任务与其下所有子任务）
     Tree { task: String },
     /// 列出当前身份可认领的任务
-    Available,
+    Available {
+        /// 连被硬依赖挡着的任务一起列，并说明被谁挡着、怎么解耦
+        #[arg(long)]
+        explain: bool,
+    },
     /// 查看单个任务全貌（描述、验收、依赖、参与者、近期事件）
     Show { task: String },
     /// 认领任务
@@ -405,8 +411,18 @@ pub enum TaskCmd {
         #[arg(long)]
         purge_events: bool,
     },
-    /// 释放认领
+    /// 释放认领（只对已认领、还没开工的任务有效；开工后要换人用 transfer）
     Release { task: String },
+    /// 转让任务：把负责人换成别人。已开工也能转，必须写原因
+    Transfer {
+        task: String,
+        /// 接手的人（Agent 名称）
+        #[arg(long)]
+        to: String,
+        /// 为什么转手，写进事件流给复盘用
+        #[arg(long)]
+        reason: String,
+    },
 
     /// 声明 TASK 依赖另一条任务
     Depend {

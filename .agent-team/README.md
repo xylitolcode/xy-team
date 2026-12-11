@@ -1,4 +1,4 @@
-<!-- team-cli-docs v2 · schema v5 · 自动生成，请勿手改 -->
+<!-- team-cli-docs v3 · schema v5 · 自动生成，请勿手改 -->
 
 # xy-team · .agent-team 使用说明
 
@@ -124,7 +124,10 @@ available/claimed  --assign--> claimed         任意未终结状态 --cancel-->
   `--review self` 的任务例外：负责人自己就能 `review` / `reject` / `complete`；
   `--review auto` 的任务 `submit` 直接变 `completed`。
 - 有子任务时，父任务 `complete` 会被拦下，直到子任务全部收尾（completed / cancelled）。
-- 有 hard 依赖没做完的任务不会出现在 `task available` 里，别硬抢。
+- 有 hard 依赖没做完的任务不会出现在 `task available` 里。这不等于不能领（`claim` 不校验依赖），
+  但先想清楚：`team task available --explain` 会告诉你被谁挡着、能不能改成 `interface` 依赖并行开工。
+- 已经开工的卡要换人，用 `team task transfer TASK-00X --to <agent> --reason "..."`：
+  `release` 只对未开工的 `claimed` 有效。两个人撞到同一张卡时，别再走 `submit → complete` 把重复劳动坐实。
 - `team task cancel TASK-00X` 是作废：状态变 `cancelled`，卡和事件都留着。
   `team task delete TASK-00X --reason "..."` 才是物理删掉整张卡（清脏数据用），
   默认补一条带快照的 `TASK_DELETED` 墓碑；加 `--purge-events` 才会连同这条任务的事件一起删除，
@@ -193,6 +196,34 @@ team wait --task TASK-001 --follow         # 跟着这个任务跑，来一条�
 
 `--follow` 只支持文本输出；要 JSON 就一次等一条。
 
+## 一次跑一串：batch
+
+Agent 一次只能发一条命令、每次都要往返一趟，很浪费。把要连着做的事用 `|` 串起来，一次跑完：
+
+```bash
+team batch "task create 补空态页 --role frontend | task claim TASK-002 | task start TASK-002"
+```
+
+输出按段隔开，哪段成功哪段崩了一眼看得出：
+
+```
+[1/3] task create 补空态页 --role frontend
+已创建 TASK-002
+──────────
+[2/3] task claim TASK-002
+阿毛 已认领 TASK-002
+──────────
+[3/3] task start TASK-002
+阿毛 开始执行 TASK-002
+```
+
+- 整串必须**加引号**——`|` 在 shell 里是管道，不加引号会被 shell 先吃掉。
+- 每段就是一条完整的 `team` 命令，不带 `team` 前缀；段内的 `--agent` / `--project` / `--format` 会按需继承外层的。
+- 默认**遇错即停**：出错的那段报出来，后面的不跑。想让后面的继续跑，加 `--keep-going`。
+- 有一段失败，整条命令退出码是 1（脚本按退出码判断时不会漏）。
+- 带 `--request-id` 时每段自动派生子键（`R1#1`、`R1#2`），重放整串不会重复执行。
+- 命令尾巴只在整串跑完后挂一次，不会每条都念一遍通知。
+
 ## 消息与事件
 
 - `team msg send --to <名字> --type request|question|blocker|handoff|review --task TASK-00X --body "..."`：点对点消息，带任务上下文。
@@ -225,6 +256,7 @@ team wait --task TASK-001 --follow         # 跟着这个任务跑，来一条�
 | 查身份要求 | `team access` |
 | 汇报阻塞 | `team task block TASK-001 --reason "等前端接口"` |
 | 记决策 | `team decision propose "用 SQLite 不引服务端" --scope db` |
+| 一串命令一次跑 | `team batch "task claim TASK-001 | task start TASK-001"` |
 | 拿上下文 | `team context --task TASK-001 --budget 4000` |
 | 重看板 | `team render` |
 
@@ -250,4 +282,4 @@ team wait --task TASK-001 --follow         # 跟着这个任务跑，来一条�
 | `TASK_STATE_INVALID` | 状态机不允许该动作，看上面的状态图 |
 | schema 版本高于程序 | CLI 太旧，`team update apply` |
 
-项目：`xy-team` · schema v5 · 文档版本 v2
+项目：`xy-team` · schema v5 · 文档版本 v3

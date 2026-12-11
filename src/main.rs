@@ -92,6 +92,7 @@ const ACCESS_ROWS: &[(&str, IdentityNeed, &str)] = &[
     ("event.list", IdentityNeed::Optional, "有身份顺带给游标，没有也能读"),
     ("msg.send", IdentityNeed::Required, "发件人必须有身份"),
     ("msg.list", IdentityNeed::Required, "看「发给我的」"),
+    ("msg.show", IdentityNeed::Required, "读一条消息得能证明你在会话里"),
     ("msg.reply", IdentityNeed::Required, "回复得署名"),
     ("msg.ack", IdentityNeed::Required, "确认得署名"),
     ("msg.resolve", IdentityNeed::Required, "标记解决得署名"),
@@ -113,6 +114,7 @@ const ACCESS_ROWS: &[(&str, IdentityNeed, &str)] = &[
     ("task.complete", IdentityNeed::Required, "推进状态写账本"),
     ("task.cancel", IdentityNeed::Required, "推进状态写账本"),
     ("task.release", IdentityNeed::Required, "推进状态写账本"),
+    ("task.transfer", IdentityNeed::Required, "换负责人要留痕"),
     ("task.delete", IdentityNeed::Required, "删卡要留墓碑"),
     ("task.depend", IdentityNeed::Required, "写依赖边"),
     ("task.undepend", IdentityNeed::Required, "删依赖边"),
@@ -157,6 +159,7 @@ fn identity_name(cmd: &Command) -> String {
         Command::Msg { cmd } => match cmd {
             MsgCmd::Send { .. } => "msg.send",
             MsgCmd::List { .. } => "msg.list",
+            MsgCmd::Show { .. } => "msg.show",
             MsgCmd::Reply { .. } => "msg.reply",
             MsgCmd::Ack { .. } => "msg.ack",
             MsgCmd::Resolve { .. } => "msg.resolve",
@@ -168,7 +171,7 @@ fn identity_name(cmd: &Command) -> String {
             TaskCmd::Show { .. } => "task.show",
             TaskCmd::Tree { .. } => "task.tree",
             TaskCmd::Deps { .. } => "task.deps",
-            TaskCmd::Available => "task.available",
+            TaskCmd::Available { .. } => "task.available",
             TaskCmd::Claim { .. } => "task.claim",
             TaskCmd::Assign { .. } => "task.assign",
             TaskCmd::Join { .. } => "task.join",
@@ -181,6 +184,7 @@ fn identity_name(cmd: &Command) -> String {
             TaskCmd::Complete { .. } => "task.complete",
             TaskCmd::Cancel { .. } => "task.cancel",
             TaskCmd::Release { .. } => "task.release",
+            TaskCmd::Transfer { .. } => "task.transfer",
             TaskCmd::Delete { .. } => "task.delete",
             TaskCmd::Depend { .. } => "task.depend",
             TaskCmd::Undepend { .. } => "task.undepend",
@@ -533,6 +537,7 @@ fn skip_notice_tail(cmd: &Command) -> bool {
             | Command::Agents
             | Command::Gc { .. }
             | Command::Msg { cmd: MsgCmd::List { .. } }
+            | Command::Msg { cmd: MsgCmd::Show { .. } }
     )
 }
 
@@ -592,7 +597,7 @@ fn is_mutating(cmd: &Command) -> bool {
                 | TaskCmd::Depend { .. }
                 | TaskCmd::Undepend { .. }
         ),
-        Command::Msg { cmd } => !matches!(cmd, MsgCmd::List { .. }),
+        Command::Msg { cmd } => !matches!(cmd, MsgCmd::List { .. } | MsgCmd::Show { .. }),
         Command::Milestone { cmd } => {
             !matches!(cmd, MilestoneCmd::List { .. } | MilestoneCmd::Show { .. })
         }
@@ -667,10 +672,11 @@ fn write_label(cmd: &Command) -> Option<&'static str> {
             TaskCmd::Cancel { .. } => "task.cancel",
             TaskCmd::Delete { .. } => "task.delete",
             TaskCmd::Release { .. } => "task.release",
+            TaskCmd::Transfer { .. } => "task.transfer",
             TaskCmd::Depend { .. } => "task.depend",
             TaskCmd::Undepend { .. } => "task.undepend",
             TaskCmd::List { .. }
-            | TaskCmd::Available
+            | TaskCmd::Available { .. }
             | TaskCmd::Deps { .. }
             | TaskCmd::Show { .. }
             | TaskCmd::Tree { .. } => return None,
@@ -693,6 +699,7 @@ fn write_label(cmd: &Command) -> Option<&'static str> {
             MsgCmd::Ack { .. } => Some("msg.ack"),
             MsgCmd::Resolve { .. } => Some("msg.resolve"),
             MsgCmd::List { .. } => None,
+            MsgCmd::Show { .. } => None,
         },
         Command::Decision { cmd } => match cmd {
             DecisionCmd::Propose { .. } => Some("decision.propose"),
@@ -1171,16 +1178,75 @@ fn cmd_task(cli: &Cli, cmd: &TaskCmd) -> Result<Report> {
             let root = tasks::get(&conn, task)?;
             task_tree_report(&conn, &root)
         }
-        TaskCmd::Available => {
+        TaskCmd::Available { explain } => {
             let actor = auth::require_identity(&identity, &ctx.project_id)?;
-            let mut items = Vec::new();
+            let mut ready = Vec::new();
+            // 被硬依赖挡着的先收着：不给解释的话，人只会看到「卡凭空少了几张」，
+            // 然后自己脑补出「死锁」，转头去抢上游的活——这正是要避免的
+            let mut parked: Vec<(Task, Vec<deps::Dependency>)> = Vec::new();
             for task in tasks::available_for(&conn, actor)? {
-                // hard 依赖没做完，先不算"可认领"，免得认领了干等
-                if deps::unsatisfied_hard(&conn, &task.id)? == 0 {
-                    items.push(task);
+                let blockers = deps::blockers(&conn, &task.id)?;
+                if blockers.is_empty() {
+                    ready.push(task);
+                } else if *explain {
+                    parked.push((task, blockers));
                 }
             }
-            Ok(task_list_report(&items))
+
+            let mut report = task_list_report(&ready);
+            if !*explain {
+                return Ok(report);
+            }
+            // 一张都领不了时说「无匹配任务」，再加上下面那段被挡清单，读起来像自相矛盾
+            if ready.is_empty() {
+                report.text = "可认领 0 张".to_string();
+            }
+
+            // 带了 --explain 就一定带 blocked 字段，空也带：
+            // 调用方不该为了「有没有被挡的卡」写两条分支
+            let parked_json: Vec<Value> = parked
+                .iter()
+                .map(|(task, blockers)| json!({ "task": task, "blockers": blockers }))
+                .collect();
+            if let Some(map) = report.data.as_object_mut() {
+                map.insert("blocked".to_string(), json!(parked_json));
+            }
+            if parked.is_empty() {
+                return Ok(report);
+            }
+
+            let mut text = report.text;
+            text.push_str(&format!(
+                "\n\n被硬依赖挡着 {} 张（没算进可认领）\n",
+                parked.len()
+            ));
+            for (task, blockers) in &parked {
+                let upstream = blockers
+                    .iter()
+                    .map(|d| {
+                        format!(
+                            "{} [{}] {} ({})",
+                            d.depends_on_code,
+                            d.dependency_type,
+                            d.depends_on_title,
+                            d.depends_on_status
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("、");
+                text.push_str(&format!("  {} ← {upstream}\n", task.code));
+                if let Some(first) = blockers.first() {
+                    text.push_str(&format!(
+                        "    形状已定、可以并行就先改依赖：team task undepend {} {} && \
+                         team task depend {} {} --type interface\n",
+                        task.code, first.depends_on_code, task.code, first.depends_on_code
+                    ));
+                }
+            }
+            text.push_str("\ninterface 类型只表示「接口形状已定，上下游可以同时开工」，不占可认领名额；\nclaim 本身不校验依赖，看到这张表不等于不能领，只是没人告诉你理由。");
+
+            report.text = text;
+            Ok(report)
         }
         TaskCmd::Show { task } => {
             let t = tasks::get(&conn, task)?;
@@ -1268,6 +1334,14 @@ fn cmd_task(cli: &Cli, cmd: &TaskCmd) -> Result<Report> {
             let actor = auth::require_identity(&identity, &ctx.project_id)?;
             let t = tasks::apply(&mut conn, actor, task, Op::Release, None)?;
             Ok(single_task_report(format!("{} 已释放回待认领", t.code), &t))
+        }
+        TaskCmd::Transfer { task, to, reason } => {
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let t = tasks::transfer(&mut conn, actor, task, to, reason)?;
+            Ok(single_task_report(
+                format!("{} 已转给 {} · 原因：{}（原负责人已收到通知）", t.code, to, reason),
+                &t,
+            ))
         }
         TaskCmd::Depend { task, depends_on, dep_type } => {
             let actor = auth::require_identity(&identity, &ctx.project_id)?;
@@ -2179,6 +2253,40 @@ fn cmd_msg(cli: &Cli, cmd: &MsgCmd) -> Result<Report> {
             }
             let text = items.iter().map(message_line).collect::<Vec<_>>().join("\n");
             Ok(Report { text, data: json!({ "messages": items }) })
+        }
+        MsgCmd::Show { msg } => {
+            let m = messages::get(&conn, msg)?;
+            // 私信就该是私信：正文只在会话双方之间展开
+            if m.from_agent != actor.id && m.to_agent != actor.id {
+                return Err(AppError::new(
+                    ErrorCode::PermissionDenied,
+                    format!("{} 不在 {} 的会话里，看不到正文", actor.name, m.code),
+                ));
+            }
+            let status = match m.status.as_str() {
+                "pending" => "未读",
+                "acknowledged" => "已读",
+                "resolved" => "已解决",
+                "closed" => "已关闭",
+                other => other,
+            }
+            .to_string();
+            let replied = m
+                .replied_at
+                .map(util::ago)
+                .unwrap_or_else(|| "未回复".to_string());
+            let mut text = message_line(&m);
+            text.push_str("\n");
+            if m.body.is_empty() {
+                text.push_str("\n（无正文）");
+            } else {
+                text.push_str(&format!("\n{}", m.body));
+            }
+            text.push_str(&format!(
+                "\n\n状态 {status} · 发出 {} · 回复 {replied}",
+                util::ago(m.created_at)
+            ));
+            Ok(Report { text, data: json!({ "message": m }) })
         }
         MsgCmd::Reply { msg, body } => {
             let body = read_body(body.as_deref(), "消息正文")?;

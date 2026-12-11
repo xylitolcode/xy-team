@@ -606,7 +606,10 @@ available/claimed  --assign--> claimed         任意未终结状态 --cancel-->
   `--review self` 的任务例外：负责人自己就能 `review` / `reject` / `complete`；
   `--review auto` 的任务 `submit` 直接变 `completed`。
 - 有子任务时，父任务 `complete` 会被拦下，直到子任务全部收尾（completed / cancelled）。
-- 有 hard 依赖没做完的任务不会出现在 `task available` 里，别硬抢。
+- 有 hard 依赖没做完的任务不会出现在 `task available` 里。这不等于不能领（`claim` 不校验依赖），
+  但先想清楚：`team task available --explain` 会告诉你被谁挡着、能不能改成 `interface` 依赖并行开工。
+- 已经开工的卡要换人，用 `team task transfer TASK-00X --to <agent> --reason "..."`：
+  `release` 只对未开工的 `claimed` 有效。两个人撞到同一张卡时，别再走 `submit → complete` 把重复劳动坐实。
 - `team task cancel TASK-00X` 是作废：状态变 `cancelled`，卡和事件都留着。
   `team task delete TASK-00X --reason "..."` 才是物理删掉整张卡（清脏数据用），
   默认补一条带快照的 `TASK_DELETED` 墓碑；加 `--purge-events` 才会连同这条任务的事件一起删除，

@@ -579,6 +579,7 @@ V1 不做跨机器身份认证。
 | reviewing | `task reject` | in_progress | 审核者 / Human / assignee（仅 `--review self`）（写入原因） |
 | available…submitted | `task cancel` | cancelled | Human |
 | claimed | `task release` | available | assignee 或 Human |
+| claimed / in_progress / blocked / submitted | `task transfer` | 状态不变，只换 assignee | assignee，或创建者 / human / reviewer / lead（必须 `--reason`） |
 
 任何不在表内的迁移一律报 `TASK_STATE_INVALID`，不做隐式纠正。校验与更新在同一个事务内完成，更新语句带 `WHERE id = ? AND status = ?`，`changes() == 1` 才算成功。
 
@@ -688,6 +689,7 @@ team task create "独立改造" --review self --milestone MS-001  # 自己的活
 team task list [--status available] [--role backend] [--mine] [--participating] [--milestone MS-001]
 team task tree TASK-001
 team task available
+team task available --explain                                # 连被 hard 依赖挡着的卡一起列，带挡路的卡和解耦命令
 team task show TASK-001
 team task join TASK-001 --role review
 team task leave TASK-001
@@ -702,7 +704,10 @@ team task reject TASK-001 --reason "缺少错误码分支"
 team task complete TASK-001
 team task cancel TASK-001
 team task release TASK-001
+team task transfer TASK-001 --to backend-agent --reason "重复劳动，文件与归属都归你"
 ```
+
+`release` 只对 `claimed` 生效——开工之后按 Ctrl-Z 没有意义。要把**已经开工**的卡交出去（两个人撞到同一张卡、或者换人接手），用 `transfer`：只换负责人，状态原样保留，`--reason` 必填并写进事件流。交棒的人立刻失去推进权，接手的人直接接着跑。没有这一跳时，唯一的出路是 `submit → complete` 把重复劳动坐实，协同就烂在那里。
 
 `--accept` 可重复，落进 `acceptance_criteria` 数组；`--priority` 缺省 `normal`。`assign` 只有创建者 / human / reviewer / lead 能用，且目标 Agent 的角色必须与任务要求的 `role` 一致，差一个就 `PERMISSION_DENIED`。
 
@@ -723,12 +728,15 @@ team msg send --to backend-agent --type question --task TASK-001 \
   --subject "接口返回格式" --body "请确认登录接口返回字段。"
 team msg send --to backend-agent --type blocker --body "$(cat reason.txt)"
 team msg list [--unread] [--task TASK-001]
+team msg show MSG-001                                        # 正文全文、状态、发出与回复时间
 team msg reply MSG-001 --body "返回 access_token 和 user 对象。"
 team msg ack MSG-001
 team msg resolve MSG-001
 ```
 
 收件人走 `--to`，不收位置参数；`--type` 缺省 `request`；`--body` 不给就从 stdin 读，长正文不必跟 shell 引号搏斗。发送者由 token 决定，没有 `--from`。
+
+`msg list` 只给一行摘要，为了看板清爽；要读正文用 `msg show`，它给全文、当前状态（`未读` / `已读` / `已解决`）和发出/回复时间。正文只在会话双方之间展开，第三方拿到 `PERMISSION_DENIED`——私信是私信。
 
 ## 8.6 收件箱
 
@@ -765,7 +773,19 @@ team task depend TASK-002 TASK-001 --type hard
 team task undepend TASK-002 TASK-001
 ```
 
-`TASK-002` 依赖 `TASK-001`。三种类型：`hard` / `soft` / `interface`。成环直接拒绝，返回冲突链路。
+`TASK-002` 依赖 `TASK-001`。三种类型的区别只有一个：**会不会让下游从 `task available` 里消失**。
+
+| 类型 | 下游还进 `task available` 吗 | 用来表达 |
+|---|---|---|
+| `hard`（默认） | 上游没完成就不进 | 真做不了：缺表、缺函数、缺环境 |
+| `interface` | 进，随时可认领 | 形状定了就能并行：前端照契约写视图，后端补实现 |
+| `soft` | 进 | 只是提醒先后顺序，不构成约束 |
+
+成环直接拒绝，返回冲突链路。
+
+`--type` 缺省是 `hard`，所以**建卡时得想一下这条**：前后端对着同一个接口并行，就该用 `interface`。一条 `hard` 能让下游白等一整天，而 `task available` 只会让它安静地消失，不解释原因——看不见的那几张卡最容易被脑补成"死锁"。看不清少了什么就跑 `team task available --explain`，它会把被挡的卡、挡路的上游、以及改成 `interface` 的具体命令一起列出来。
+
+`claim` 本身不校验依赖：`hard` 只影响它出不出现在推荐列表里。这是刻意的，紧急时允许硬上——但也意味着**"没出现在列表里"不等于"不能领"**，别把推荐当门禁。
 
 ## 8.10 决策
 

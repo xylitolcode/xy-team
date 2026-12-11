@@ -793,6 +793,126 @@ pub fn assign(
     Ok(updated)
 }
 
+/// 转让负责人：和 assign 的分工是——
+/// assign 是管理员空投（只对 available / claimed），transfer 是负责人交棒（开工后也行）。
+/// 两个 Agent 撞到同一张卡上时，必须有办法把"我做完的东西 + 归属"一起交出去，
+/// 否则只能 submit → complete 把重复劳动坐实，协同就烂在这。
+pub fn transfer(
+    conn: &mut Connection,
+    actor: &Agent,
+    reference: &str,
+    to_name: &str,
+    reason: &str,
+) -> Result<Task> {
+    if reason.trim().is_empty() {
+        return Err(AppError::new(
+            ErrorCode::Usage,
+            "transfer 需要 --reason 说明转手原因（会写进事件流）",
+        ));
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get(&tx, reference)?;
+
+    let is_assignee = task.assignee.as_deref() == Some(actor.id.as_str());
+    if !is_assignee && !can_review(actor, &task.created_by) {
+        return Err(AppError::new(
+            ErrorCode::PermissionDenied,
+            format!("{} 不是由 {} 负责，且无权转让", task.code, actor.name),
+        ));
+    }
+
+    if !matches!(
+        task.status.as_str(),
+        "claimed" | "in_progress" | "blocked" | "submitted"
+    ) {
+        return Err(AppError::new(
+            ErrorCode::TaskStateInvalid,
+            format!(
+                "任务 {} 当前状态为 {}，只有 claimed / in_progress / blocked / submitted 可以转让；\
+                 还没开工就换人用 assign，不想干了用 release",
+                task.code, task.status
+            ),
+        ));
+    }
+
+    let previous = task.assignee.clone().ok_or_else(|| {
+        AppError::new(
+            ErrorCode::TaskStateInvalid,
+            format!("{} 还没有负责人，用 assign 指派", task.code),
+        )
+    })?;
+
+    let target = agents::find_by_name(&tx, to_name)?
+        .ok_or_else(|| AppError::new(ErrorCode::AgentNotFound, format!("Agent {to_name} 不存在")))?;
+    if target.id == previous {
+        return Err(AppError::new(
+            ErrorCode::Usage,
+            format!("{} 的负责人已经是 {}，无需转让", task.code, target.name),
+        ));
+    }
+
+    if let (Some(required), mine) = (&task.role, target.role.as_deref()) {
+        if Some(required.as_str()) != mine {
+            return Err(AppError::new(
+                ErrorCode::PermissionDenied,
+                format!(
+                    "{} 需要 {} 角色，{} 当前角色是 {}",
+                    task.code,
+                    required,
+                    target.name,
+                    mine.unwrap_or("无")
+                ),
+            )
+            .with_details(json!({"required_role": required, "target_role": mine})));
+        }
+    }
+
+    let previous_name = task
+        .assignee_name
+        .clone()
+        .unwrap_or_else(|| previous.clone());
+    let now = now_ts();
+    // 状态原样保留：已开工的仍然在开工，被上游挡着的仍然算阻塞，换的只是人
+    let changed = tx.execute(
+        "UPDATE tasks SET assignee=?1, updated_at=?2 WHERE id=?3 AND assignee=?4",
+        params![target.id, now, task.id, previous],
+    )?;
+    if changed != 1 {
+        return Err(AppError::new(
+            ErrorCode::TaskAlreadyClaimed,
+            format!("任务 {} 的负责人刚被别人改掉，转让失败", task.code),
+        ));
+    }
+
+    let event_id = events::append(
+        &tx,
+        "TASK_TRANSFERRED",
+        &actor.id,
+        "task",
+        &task.id,
+        json!({
+            "code": task.code,
+            "from": previous_name,
+            "to": target.name,
+            "status": task.status,
+            "reason": reason,
+        }),
+    )?;
+
+    let mut recipients = vec![target.id.clone(), previous.clone()];
+    recipients.push(task.created_by.clone());
+    for participant in &task.participants {
+        recipients.push(participant.agent_id.clone());
+    }
+    recipients.retain(|r| r != &actor.id);
+    events::notify(&tx, event_id, &recipients)?;
+
+    let updated = get(&tx, &task.code)?;
+    tx.commit()?;
+    Ok(updated)
+}
+
 // ---------------------------------------------------------------- 参与者
 
 /// 任务还在推进中才允许加入；已完成/已取消的任务不再扩充协作面

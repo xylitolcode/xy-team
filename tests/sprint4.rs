@@ -85,7 +85,7 @@ fn at<'a>(v: &'a Value, path: &[&str]) -> &'a Value {
 // ---------------------------------------------------------------- 依赖
 
 #[test]
-fn hard_dependency_blocks_claim_until_done() {
+fn hard_dependency_hides_task_from_available_until_done() {
     let s = Sandbox::new("dep");
     s.join("human", "human");
     s.join("backend", "backend");
