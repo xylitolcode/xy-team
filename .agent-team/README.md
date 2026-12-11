@@ -1,4 +1,4 @@
-<!-- team-cli-docs v2 · schema v4 · 自动生成，请勿手改 -->
+<!-- team-cli-docs v2 · schema v5 · 自动生成，请勿手改 -->
 
 # xy-team · .agent-team 使用说明
 
@@ -159,6 +159,40 @@ team pit resolve PIT-003
   `[limits] pit_max_chars = 500` 就能改。超了直接拒，并告诉你要砍多少字。
 - 坑是路标，不是存档：写现象 + 绕法，别把整段调试日志倒进来。
 
+## 命令尾巴：通知自己送上门
+
+不用记着去开收件箱。**每条命令跑完，末尾会自动带上这段时间发给你的新事**：
+
+```
+TASK-002  ⏳ 待认领  normal  backend  待认领  联调
+
+📬 新通知
+  #6  老金 · MSG-002 → 阿毛 「字段命名」 · 新消息 · 2s 前
+  #9  阿毛 · TASK-001 available → claimed · 认领 · 5s 前
+```
+
+- 看过就不再重复：尾巴有自己的游标（`agent_tail_cursors`），和 `team wait` 的游标分开，
+  互不吃掉对方的事件。
+- 只挂文本输出；`--format json` 不会被塞进非结构化尾巴。
+- `inbox` / `wait` / `event list` / `msg list` 不挂（它们本身就是通知）。
+
+## 监听：等一条，或者一直跟着
+
+```bash
+team wait --timeout 60s                    # 等一条发给我的事，拿到就退出
+team wait --from 老金 --timeout 60s        # 只等某个 Agent 的消息（名字或 id）
+team wait --task TASK-001 --follow         # 跟着这个任务跑，来一条打一条，Ctrl-C 结束
+```
+
+每行都是人话，直接看得出发生了什么：
+
+```
+#12  老金 · TASK-003 in_progress → submitted · 提交 · 3s 前
+#13  阿毛 · MSG-004 → 老金 「接口字段」 · 新消息 · 8s 前
+```
+
+`--follow` 只支持文本输出；要 JSON 就一次等一条。
+
 ## 消息与事件
 
 - `team msg send --to <名字> --type request|question|blocker|handoff|review --task TASK-00X --body "..."`：点对点消息，带任务上下文。
@@ -216,4 +250,4 @@ team pit resolve PIT-003
 | `TASK_STATE_INVALID` | 状态机不允许该动作，看上面的状态图 |
 | schema 版本高于程序 | CLI 太旧，`team update apply` |
 
-项目：`xy-team` · schema v4 · 文档版本 v2
+项目：`xy-team` · schema v5 · 文档版本 v2

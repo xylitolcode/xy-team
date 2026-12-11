@@ -88,6 +88,7 @@ const ACCESS_ROWS: &[(&str, IdentityNeed, &str)] = &[
     ("next", IdentityNeed::Required, "建议按我的任务算"),
     ("context", IdentityNeed::Required, "上下文按我的视角拼"),
     ("wait", IdentityNeed::Required, "要写自己的事件游标"),
+    ("batch", IdentityNeed::NotNeeded, "批量执行壳子，身份由里面每条命令各自决定"),
     ("event.list", IdentityNeed::Optional, "有身份顺带给游标，没有也能读"),
     ("msg.send", IdentityNeed::Required, "发件人必须有身份"),
     ("msg.list", IdentityNeed::Required, "看「发给我的」"),
@@ -151,6 +152,7 @@ fn identity_name(cmd: &Command) -> String {
         Command::Next => "next".into(),
         Command::Context { .. } => "context".into(),
         Command::Wait { .. } => "wait".into(),
+        Command::Batch { .. } => "batch".into(),
         Command::Event { .. } => "event.list".into(),
         Command::Msg { cmd } => match cmd {
             MsgCmd::Send { .. } => "msg.send",
@@ -225,17 +227,24 @@ fn main() {
     let cli = Cli::parse();
 
     match run(&cli) {
-        Ok(report) => match cli.format {
-            Format::Json => {
-                let payload = json!({
-                    "ok": true,
-                    "protocol_version": PROTOCOL_VERSION,
-                    "data": report.data,
-                });
-                println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+        Ok(report) => {
+            match cli.format {
+                Format::Json => {
+                    let payload = json!({
+                        "ok": true,
+                        "protocol_version": PROTOCOL_VERSION,
+                        "data": report.data,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+                }
+                Format::Text => println!("{}", report.text),
             }
-            Format::Text => println!("{}", report.text),
-        },
+            // batch 里有一段崩了，整串就不算成功：脚本按退出码判断时别被骗
+            let failed = report.data.get("failed").and_then(Value::as_u64).unwrap_or(0);
+            if matches!(cli.command, Command::Batch { .. }) && failed > 0 {
+                std::process::exit(1);
+            }
+        }
         Err(err) => {
             match cli.format {
                 // stdout 只输出结构化结果，错误一律走 stderr
@@ -265,6 +274,17 @@ fn main() {
 }
 
 fn run(cli: &Cli) -> Result<Report> {
+    // batch 自己会逐段调度，不要让外层再套一层尾巴
+    if let Command::Batch { script, keep_going } = &cli.command {
+        return run_batch(cli, script, *keep_going);
+    }
+    let report = run_one(cli)?;
+    // 成功的命令顺手把"我还没见过的通知"挂在末尾：Agent 不用专门去翻收件箱
+    Ok(with_notice_tail(cli, report))
+}
+
+/// 跑一条命令：幂等层 / 派发 / 写命令后刷文档。不带命令尾巴。
+fn run_one(cli: &Cli) -> Result<Report> {
     let outcome = if let (Some(label), Some(request_id)) = (write_label(&cli.command), cli.request_id.as_deref())
     {
         run_idempotent(cli, label, request_id)
@@ -277,11 +297,222 @@ fn run(cli: &Cli) -> Result<Report> {
             let _ = docs::render(&root);
         }
     }
-    // 成功的命令顺手把"我还没见过的通知"挂在末尾：Agent 不用专门去翻收件箱
-    match outcome {
-        Ok(report) => Ok(with_notice_tail(cli, report)),
-        Err(err) => Err(err),
+    outcome
+}
+
+// ---------------------------------------------------------------- 批量执行
+
+/// 跑 `team batch "a | b | c"`：每段是一条完整的 team 命令，结果一段一段隔开
+fn run_batch(cli: &Cli, script: &str, keep_going: bool) -> Result<Report> {
+    let segments = split_top_level(script, '|')
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    if segments.is_empty() {
+        return Err(AppError::new(ErrorCode::Usage, "batch 里没有命令。用法：team batch \"task start TASK-001 | task complete TASK-001\""));
     }
+
+    let total = segments.len();
+    let mut blocks: Vec<String> = Vec::new();
+    let mut results: Vec<Value> = Vec::new();
+    let mut failed = 0usize;
+    let mut first_failure: Option<(usize, String, ErrorCode)> = None;
+
+    for (index, segment) in segments.iter().enumerate() {
+        let position = index + 1;
+        let words = split_words(segment)?;
+        if words.first().map(String::as_str) == Some("batch") {
+            return Err(AppError::new(ErrorCode::Usage, "batch 不能再套 batch"));
+        }
+        let argv = build_segment_argv(cli, &words, position);
+
+        let parsed = match Cli::try_parse_from(&argv) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                // 解析失败也算这一段失败，同样受 --keep-going 控制
+                let message = clap_brief(&err);
+                failed += 1;
+                blocks.push(format!(
+                    "[{position}/{total}] {segment}\n✗ USAGE_ERROR · {message}"
+                ));
+                results.push(json!({
+                    "index": position,
+                    "command": segment,
+                    "ok": false,
+                    "error": { "code": "USAGE_ERROR", "message": message },
+                }));
+                if first_failure.is_none() {
+                    first_failure = Some((position, message, ErrorCode::Usage));
+                }
+                if !keep_going {
+                    blocks.push(format!(
+                        "停在 [{}]，后面的 {} 条没跑。加 --keep-going 可以一路跑完。",
+                        position,
+                        total - position
+                    ));
+                    break;
+                }
+                continue;
+            }
+        };
+
+        match run_one(&parsed) {
+            Ok(report) => {
+                blocks.push(format!("[{position}/{total}] {segment}\n{}", report.text));
+                results.push(json!({
+                    "index": position,
+                    "command": segment,
+                    "ok": true,
+                    "data": report.data,
+                }));
+            }
+            Err(err) => {
+                failed += 1;
+                let code = err.code;
+                let message = err.message.clone();
+                blocks.push(format!("[{position}/{total}] {segment}\n✗ {} · {}", code.as_str(), message));
+                results.push(json!({
+                    "index": position,
+                    "command": segment,
+                    "ok": false,
+                    "error": { "code": code.as_str(), "message": message },
+                }));
+                if first_failure.is_none() {
+                    first_failure = Some((position, err.message.clone(), code));
+                }
+                if !keep_going {
+                    blocks.push(format!(
+                        "停在 [{}]，后面的 {} 条没跑。加 --keep-going 可以一路跑完。",
+                        position,
+                        total - position
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut text = blocks.join("\n\n──────────\n");
+    if failed > 0 {
+        if let Some((position, _, code)) = &first_failure {
+            text.push_str(&format!(
+                "\n\n✗ {total} 条里有 {failed} 条失败（第一条是第 {position} 条，{}）",
+                code.as_str()
+            ));
+        }
+    }
+    // 整串跑完只在最后挂一次尾巴，免得每条都念一遍
+    let report = Report {
+        text,
+        data: json!({ "total": total, "failed": failed, "results": results }),
+    };
+    Ok(with_notice_tail(cli, report))
+}
+
+/// 把全局参数带到每一段里；段内自己写了的就不重复带
+fn build_segment_argv(cli: &Cli, words: &[String], position: usize) -> Vec<String> {
+    let mut argv: Vec<String> = vec!["team".to_string()];
+    if !has_flag(words, "--format") && cli.format == Format::Json {
+        argv.extend(["--format".into(), "json".into()]);
+    }
+    if !has_flag(words, "--agent") {
+        if let Some(agent) = &cli.agent {
+            argv.extend(["--agent".into(), agent.clone()]);
+        }
+    }
+    if !has_flag(words, "--project") {
+        if let Some(project) = &cli.project {
+            argv.extend(["--project".into(), project.display().to_string()]);
+        }
+    }
+    if !has_flag(words, "--request-id") {
+        if let Some(request_id) = &cli.request_id {
+            // 每段一份独立的幂等键，否则第二段会被当成第一段的重放
+            argv.extend(["--request-id".into(), format!("{request_id}#{position}")]);
+        }
+    }
+    argv.extend(words.iter().cloned());
+    argv
+}
+
+fn has_flag(words: &[String], flag: &str) -> bool {
+    words
+        .iter()
+        .any(|w| w == flag || w.starts_with(&format!("{flag}=")))
+}
+
+/// 按字符切分，引号里的分隔符不算
+fn split_top_level(input: &str, separator: char) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in input.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                current.push(ch);
+            }
+            Some(_) => current.push(ch),
+            None if ch == '\'' || ch == '"' => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            None if ch == separator => {
+                parts.push(std::mem::take(&mut current));
+            }
+            None => current.push(ch),
+        }
+    }
+    parts.push(current);
+    parts
+}
+
+/// 迷你分词：认单双引号，引号外按空白切
+fn split_words(segment: &str) -> Result<Vec<String>> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut has_token = false;
+    let mut quote: Option<char> = None;
+    for ch in segment.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+            }
+            Some(_) => current.push(ch),
+            None if ch == '\'' || ch == '"' => {
+                quote = Some(ch);
+                has_token = true;
+            }
+            None if ch.is_whitespace() => {
+                if has_token {
+                    words.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            None => {
+                current.push(ch);
+                has_token = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err(AppError::new(ErrorCode::Usage, format!("batch 里有没闭合的引号：{segment}")));
+    }
+    if has_token {
+        words.push(current);
+    }
+    Ok(words)
+}
+
+/// clap 的报错动辄十几行，这里只留一句
+fn clap_brief(err: &clap::Error) -> String {
+    err.to_string()
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("参数有误")
+        .to_string()
 }
 
 /// 这些命令自己就是通知，再挂尾巴等于重复念
@@ -499,6 +730,8 @@ fn dispatch(cli: &Cli) -> Result<Report> {
         Command::Decision { cmd } => cmd_decision(cli, cmd),
         Command::Gc { idempotency_days } => cmd_gc(cli, *idempotency_days),
         Command::Update { cmd } => cmd_update(cmd),
+        // 走到这里说明是被 batch 段里又写了 batch，run_batch 已经拦过一次
+        Command::Batch { .. } => Err(AppError::new(ErrorCode::Usage, "batch 不能再套 batch")),
         Command::Wait { timeout, interval, from, task, event_type, from_cursor, follow } => cmd_wait(
             cli,
             timeout,

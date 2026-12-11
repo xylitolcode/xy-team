@@ -18,7 +18,7 @@ use crate::util::{ago, fmt_utc, now_ts};
 use std::path::{Path, PathBuf};
 
 /// 文档格式版本。改了排版就加一，旧文件会被自动重写。
-pub const DOCS_VERSION: u32 = 2;
+pub const DOCS_VERSION: u32 = 3;
 
 pub const TASKS_FILE: &str = "TASKS.md";
 pub const README_FILE: &str = "README.md";
@@ -675,6 +675,34 @@ team wait --task TASK-001 --follow         # 跟着这个任务跑，来一条�
 
 `--follow` 只支持文本输出；要 JSON 就一次等一条。
 
+## 一次跑一串：batch
+
+Agent 一次只能发一条命令、每次都要往返一趟，很浪费。把要连着做的事用 `|` 串起来，一次跑完：
+
+```bash
+team batch "task create 补空态页 --role frontend | task claim TASK-002 | task start TASK-002"
+```
+
+输出按段隔开，哪段成功哪段崩了一眼看得出：
+
+```
+[1/3] task create 补空态页 --role frontend
+已创建 TASK-002
+──────────
+[2/3] task claim TASK-002
+阿毛 已认领 TASK-002
+──────────
+[3/3] task start TASK-002
+阿毛 开始执行 TASK-002
+```
+
+- 整串必须**加引号**——`|` 在 shell 里是管道，不加引号会被 shell 先吃掉。
+- 每段就是一条完整的 `team` 命令，不带 `team` 前缀；段内的 `--agent` / `--project` / `--format` 会按需继承外层的。
+- 默认**遇错即停**：出错的那段报出来，后面的不跑。想让后面的继续跑，加 `--keep-going`。
+- 有一段失败，整条命令退出码是 1（脚本按退出码判断时不会漏）。
+- 带 `--request-id` 时每段自动派生子键（`R1#1`、`R1#2`），重放整串不会重复执行。
+- 命令尾巴只在整串跑完后挂一次，不会每条都念一遍通知。
+
 ## 消息与事件
 
 - `team msg send --to <名字> --type request|question|blocker|handoff|review --task TASK-00X --body "..."`：点对点消息，带任务上下文。
@@ -707,6 +735,7 @@ team wait --task TASK-001 --follow         # 跟着这个任务跑，来一条�
 | 查身份要求 | `team access` |
 | 汇报阻塞 | `team task block TASK-001 --reason "等前端接口"` |
 | 记决策 | `team decision propose "用 SQLite 不引服务端" --scope db` |
+| 一串命令一次跑 | `team batch "task claim TASK-001 | task start TASK-001"` |
 | 拿上下文 | `team context --task TASK-001 --budget 4000` |
 | 重看板 | `team render` |
 

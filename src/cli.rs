@@ -202,6 +202,17 @@ pub enum Command {
         #[arg(long, value_name = "N")]
         from_cursor: Option<i64>,
     },
+
+    /// 一次跑一串命令，用 | 分隔（整串要加引号）
+    Batch {
+        /// 形如 "task start TASK-001 | task complete TASK-001"，
+        /// 每段就是一条完整的 team 命令（不带 team 前缀）
+        #[arg(value_name = "SCRIPT")]
+        script: String,
+        /// 某段失败也继续跑后面的（默认遇错即停）
+        #[arg(long)]
+        keep_going: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
