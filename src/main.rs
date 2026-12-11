@@ -12,6 +12,7 @@ mod identity;
 mod idem;
 mod messages;
 mod milestones;
+mod mode;
 mod notices;
 mod pits;
 mod project;
@@ -23,7 +24,7 @@ mod views;
 mod wait;
 
 use clap::Parser;
-use cli::{Cli, Command, DecisionCmd, EventCmd, Format, MilestoneCmd, MsgCmd, PitCmd, TaskCmd, UpdateCmd};
+use cli::{Cli, Command, DecisionCmd, EventCmd, Format, MilestoneCmd, ModeCmd, MsgCmd, PitCmd, TaskCmd, UpdateCmd};
 use config::PROTOCOL_VERSION;
 use error::{AppError, ErrorCode, Result};
 use rusqlite::{Connection, TransactionBehavior};
@@ -31,9 +32,6 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use tasks::{Op, Task};
 use util::now_ts;
-
-/// Agent 超过该秒数未交互，查询侧推导为 offline
-const OFFLINE_AFTER_SECS: i64 = 900;
 
 struct Report {
     text: String,
@@ -86,6 +84,10 @@ const ACCESS_ROWS: &[(&str, IdentityNeed, &str)] = &[
     ("claim", IdentityNeed::Required, "认领角色，要记在谁头上"),
     ("inbox", IdentityNeed::Required, "收件箱是「我的」"),
     ("next", IdentityNeed::Required, "建议按我的任务算"),
+    ("mode", IdentityNeed::Optional, "看模式公开；带身份会按「我」排除自己的卡"),
+    ("mode.set", IdentityNeed::Required, "改默认值要记在谁头上"),
+    ("off", IdentityNeed::Required, "下班是「我」的声明，得署名"),
+    ("on", IdentityNeed::Required, "上班同上"),
     ("context", IdentityNeed::Required, "上下文按我的视角拼"),
     ("wait", IdentityNeed::Required, "要写自己的事件游标"),
     ("batch", IdentityNeed::NotNeeded, "批量执行壳子，身份由里面每条命令各自决定"),
@@ -152,6 +154,13 @@ fn identity_name(cmd: &Command) -> String {
         Command::Update { .. } => "update".into(),
         Command::Inbox => "inbox".into(),
         Command::Next => "next".into(),
+        Command::Mode { action } => match action {
+            Some(ModeCmd::Set { .. }) => "mode.set",
+            _ => "mode",
+        }
+        .into(),
+        Command::Off { .. } => "off".into(),
+        Command::On => "on".into(),
         Command::Context { .. } => "context".into(),
         Command::Wait { .. } => "wait".into(),
         Command::Batch { .. } => "batch".into(),
@@ -161,6 +170,8 @@ fn identity_name(cmd: &Command) -> String {
             MsgCmd::List { .. } => "msg.list",
             MsgCmd::Show { .. } => "msg.show",
             MsgCmd::Reply { .. } => "msg.reply",
+            MsgCmd::Decline { .. } => "msg.decline",
+            MsgCmd::Close { .. } => "msg.close",
             MsgCmd::Ack { .. } => "msg.ack",
             MsgCmd::Resolve { .. } => "msg.resolve",
         }
@@ -541,6 +552,79 @@ fn skip_notice_tail(cmd: &Command) -> bool {
     )
 }
 
+/// 欠条：谁还欠谁一个回复。命令尾巴和收件箱共用这一处口径。
+///
+/// Agent 不会记得「我发出去的问题还没人回」，上下文一压缩就忘。所以不靠自觉：
+/// 它跑的任意一条命令都顺手把欠条顶到眼前，忘了也会被再念一遍。
+fn debt_block(
+    conn: &rusqlite::Connection,
+    actor: &agents::Agent,
+    owed_max: usize,
+    wait_max: usize,
+) -> String {
+    let threads = match views::open_threads(conn, actor) {
+        Ok(items) => items,
+        Err(_) => return String::new(),
+    };
+    if threads.is_empty() {
+        return String::new();
+    }
+    let now = util::now_ts();
+    let owed: Vec<&views::OpenThread> = threads.iter().filter(|t| t.is_owed()).collect();
+    // 刚发出去的问题不算「在等」：等满 2 分钟才值得提，否则每次发消息都被念一遍
+    let waiting: Vec<&views::OpenThread> = threads
+        .iter()
+        .filter(|t| !t.is_owed())
+        .filter(|t| now - t.oldest_at >= 120)
+        .collect();
+
+    let mut out = String::new();
+    if !owed.is_empty() {
+        out.push_str(&format!("\n📌 等你回（{}）", owed.len()));
+        for thread in owed.iter().take(owed_max) {
+            out.push_str(&format!(
+                "\n  {} {}「{}」· {} · {} 条往来",
+                thread.reply_to,
+                thread.peer,
+                thread.subject,
+                util::ago(thread.oldest_at),
+                thread.count
+            ));
+            if let Some(expects) = &thread.expects {
+                out.push_str(&format!("\n     他要：{expects}"));
+            }
+        }
+        if owed.len() > owed_max {
+            out.push_str(&format!("\n  还有 {} 条，team inbox 看全", owed.len() - owed_max));
+        }
+    }
+    if !waiting.is_empty() {
+        out.push_str(&format!("\n⏳ 你在等（{}）", waiting.len()));
+        for thread in waiting.iter().take(wait_max) {
+            let stale = now - thread.oldest_at > 1800;
+            out.push_str(&format!(
+                "\n  {} {}「{}」· {}{}",
+                thread.reply_to,
+                thread.peer,
+                thread.subject,
+                util::ago(thread.oldest_at),
+                if stale { " · 别干等，先干别的或自己拍板" } else { "" }
+            ));
+        }
+        if waiting.len() > wait_max {
+            out.push_str(&format!("\n  还有 {} 条", waiting.len() - wait_max));
+        }
+    }
+    let mutual = views::mutual_waits(&threads);
+    if !mutual.is_empty() {
+        out.push_str(&format!(
+            "\n⚠ 你和 {} 互相在等对方的回复，两边都不会动 —— 直接决策，或先回一条打破僵局",
+            mutual.join("、")
+        ));
+    }
+    out
+}
+
 /// 在报告末尾追加未读通知。失败不影响主命令——尾巴是附加价值，不是主线
 fn with_notice_tail(cli: &Cli, report: Report) -> Report {
     if cli.format != Format::Text || skip_notice_tail(&cli.command) {
@@ -549,7 +633,7 @@ fn with_notice_tail(cli: &Cli, report: Report) -> Report {
     let Ok(ctx) = project_ctx(cli) else {
         return report;
     };
-    let Ok(conn) = open_db(&ctx) else {
+    let Ok(mut conn) = open_db(&ctx) else {
         return report;
     };
     let Ok(Some(actor)) = auth::authenticate_optional(&conn, &ctx.project_id, cli.agent.as_deref())
@@ -557,19 +641,30 @@ fn with_notice_tail(cli: &Cli, report: Report) -> Report {
         return report;
     };
 
-    let lines = notices::take(&conn, &actor.id, 5).unwrap_or_default();
-    if lines.is_empty() {
+    let lines = notices::take(&mut conn, &actor.id, 5).unwrap_or_default();
+    let backlog = if lines.is_empty() {
+        0
+    } else {
+        notices::backlog(&conn, &actor.id).unwrap_or(0)
+    };
+    let debts = debt_block(&conn, &actor, 3, 2);
+    if lines.is_empty() && debts.is_empty() {
         return report;
     }
-    let backlog = notices::backlog(&conn, &actor.id).unwrap_or(0);
 
     let mut text = report.text;
-    text.push_str("\n\n📬 新通知");
-    for line in &lines {
-        text.push_str(&format!("\n  {line}"));
+    if !lines.is_empty() {
+        text.push_str("\n\n📬 新通知");
+        for line in &lines {
+            text.push_str(&format!("\n  {line}"));
+        }
+        if backlog > 0 {
+            text.push_str(&format!("\n  还有 {backlog} 条，team inbox 看全"));
+        }
     }
-    if backlog > 0 {
-        text.push_str(&format!("\n  还有 {backlog} 条，team inbox 看全"));
+    if !debts.is_empty() {
+        text.push_str("\n");
+        text.push_str(&debts);
     }
     Report { text, data: report.data }
 }
@@ -605,6 +700,9 @@ fn is_mutating(cmd: &Command) -> bool {
         Command::Decision { cmd } => {
             !matches!(cmd, DecisionCmd::List { .. } | DecisionCmd::Export { .. })
         }
+        Command::Mode { action } => matches!(action, Some(ModeCmd::Set { .. })),
+        // 上下班会改看板的队友表，算写命令
+        Command::Off { .. } | Command::On => true,
         _ => false,
     }
 }
@@ -696,6 +794,8 @@ fn write_label(cmd: &Command) -> Option<&'static str> {
         Command::Msg { cmd } => match cmd {
             MsgCmd::Send { .. } => Some("msg.send"),
             MsgCmd::Reply { .. } => Some("msg.reply"),
+            MsgCmd::Decline { .. } => Some("msg.decline"),
+            MsgCmd::Close { .. } => Some("msg.close"),
             MsgCmd::Ack { .. } => Some("msg.ack"),
             MsgCmd::Resolve { .. } => Some("msg.resolve"),
             MsgCmd::List { .. } => None,
@@ -733,6 +833,9 @@ fn dispatch(cli: &Cli) -> Result<Report> {
         Command::Export { out, compact } => cmd_export(cli, out.as_deref(), *compact),
         Command::Import { input, mode, force } => cmd_import(cli, input, mode, *force),
         Command::Next => cmd_next(cli),
+        Command::Mode { action } => cmd_mode(cli, action.as_ref()),
+        Command::Off { reason } => cmd_off(cli, reason.as_deref()),
+        Command::On => cmd_on(cli),
         Command::Context { task, budget } => cmd_context(cli, task.as_deref(), *budget),
         Command::Decision { cmd } => cmd_decision(cli, cmd),
         Command::Gc { idempotency_days } => cmd_gc(cli, *idempotency_days),
@@ -967,6 +1070,15 @@ fn cmd_whoami(cli: &Cli) -> Result<Report> {
     Ok(Report { text, data })
 }
 
+/// 下班的人自己动手时的提醒。不拦——他可能只是忘了 `team on`，
+/// 但状态和事实不一致这件事本身要说出来。
+fn off_duty_nudge(actor: &agents::Agent) -> String {
+    match actor.duty_note().filter(|_| actor.is_off_duty()) {
+        Some(note) => format!("\n⚠ 你还在下班状态（{note}），忙完记得 team on"),
+        None => String::new(),
+    }
+}
+
 fn cmd_agents(cli: &Cli) -> Result<Report> {
     let ctx = project_ctx(cli)?;
     let conn = open_db(&ctx)?;
@@ -975,22 +1087,19 @@ fn cmd_agents(cli: &Cli) -> Result<Report> {
 
     let mut text = String::new();
     text.push_str(&format!(
-        "{:<16} {:<14} {:<10} {:<10} {}\n",
-        "名字", "平台", "角色", "状态", "最近活跃"
+        "{:<16} {:<14} {:<10} {:<10} {:<12} {}\n",
+        "名字", "平台", "角色", "状态", "最近活跃", "说明"
     ));
     for agent in &list {
-        let derived = if now - agent.last_seen_at > OFFLINE_AFTER_SECS {
-            "offline"
-        } else {
-            agent.status.as_str()
-        };
+        // 状态列：意愿优先（off），再看观测（offline），最后是自报值
         text.push_str(&format!(
-            "{:<16} {:<14} {:<10} {:<10} {}\n",
+            "{:<16} {:<14} {:<10} {:<10} {:<12} {}\n",
             agent.name,
             agent.platform.clone().unwrap_or_else(|| "-".to_string()),
             agent.role.clone().unwrap_or_else(|| "-".to_string()),
-            derived,
-            util::ago(agent.last_seen_at)
+            agent.status_label(now),
+            util::ago(agent.last_seen_at),
+            agent.duty_note().unwrap_or_default()
         ));
     }
     if list.is_empty() {
@@ -999,10 +1108,13 @@ fn cmd_agents(cli: &Cli) -> Result<Report> {
 
     let data = json!({
         "agents": list.iter().map(|a| {
-            let derived = if now - a.last_seen_at > OFFLINE_AFTER_SECS { "offline" } else { a.status.as_str() };
             json!({
                 "id": a.id, "name": a.name, "platform": a.platform, "role": a.role,
-                "status": derived, "last_seen_at": a.last_seen_at,
+                "status": a.status_label(now),
+                "off_duty": a.is_off_duty(),
+                "off_duty_at": a.off_duty_at,
+                "off_duty_reason": a.off_duty_reason,
+                "last_seen_at": a.last_seen_at,
             })
         }).collect::<Vec<_>>(),
     });
@@ -1089,13 +1201,21 @@ fn cmd_render(cli: &Cli, check: bool, tasks_only: bool) -> Result<Report> {
     let root = project::resolve_root(cli.project.as_deref())?;
 
     if check {
-        let current = docs::is_rendered(&root)?;
+        let mismatch = docs::first_mismatch(&root)?;
+        let current = mismatch.is_none();
         let text = if current {
             "TASKS.md 是最新的".to_string()
         } else {
-            "TASKS.md 已过期，跑一次 team render 重算".to_string()
+            let (expected, actual) = mismatch.unwrap();
+            // 只报第一处：够定位了，全量 diff 反而淹没人
+            format!(
+                "TASKS.md 已过期，跑一次 team render 重算\n  期望: {expected}\n  实际: {actual}"
+            )
         };
-        return Ok(Report { text, data: json!({"up_to_date": current}) });
+        return Ok(Report {
+            text,
+            data: json!({"up_to_date": current}),
+        });
     }
 
     if tasks_only {
@@ -1134,6 +1254,13 @@ fn cmd_task(cli: &Cli, cmd: &TaskCmd) -> Result<Report> {
     match cmd {
         TaskCmd::Create { title, role, priority, description, acceptance, parent, milestone, review_mode } => {
             let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            // 审核方式不给就按当前模式取默认：单人模式没人替你验，默认 self；
+            // 其余默认 cross。模式是软约束，这里只是改默认值，显式传参永远优先。
+            let (effective, _, _) = mode::effective(&conn, Some(&actor.id))?;
+            let (review_mode, from_default) = match review_mode.as_deref() {
+                Some(value) => (value.to_string(), false),
+                None => (effective.review_default().to_string(), true),
+            };
             let task = tasks::create(
                 &mut conn,
                 actor,
@@ -1142,16 +1269,22 @@ fn cmd_task(cli: &Cli, cmd: &TaskCmd) -> Result<Report> {
                     role: role.as_deref(),
                     priority,
                     description,
-                    acceptance,
+                    acceptance: acceptance.as_slice(),
                     parent: parent.as_deref(),
                     milestone: milestone.as_deref(),
-                    review_mode,
+                    review_mode: &review_mode,
                 },
             )?;
             let lead = match (&task.parent_code, &task.milestone_code) {
                 (Some(parent), _) => format!("已创建 {} · {} 的子任务", task.code, parent),
                 (None, Some(ms)) => format!("已创建 {} · 归入 {ms}", task.code),
                 (None, None) => format!("已创建 {}", task.code),
+            };
+            // 只有单人模式的默认值和以前不一样，值得说一句；其余照旧，不刷屏
+            let lead = if from_default && effective == mode::Mode::Solo {
+                format!("{lead}（单人模式，默认自己验）")
+            } else {
+                lead
             };
             Ok(single_task_report(lead, &task))
         }
@@ -1269,17 +1402,21 @@ fn cmd_task(cli: &Cli, cmd: &TaskCmd) -> Result<Report> {
         TaskCmd::Claim { task } => {
             let actor = auth::require_identity(&identity, &ctx.project_id)?;
             let t = tasks::apply(&mut conn, actor, task, Op::Claim, None)?;
-            Ok(single_task_report(format!("{} 已认领 {}", actor.name, t.code), &t))
+            let mut report = single_task_report(format!("{} 已认领 {}", actor.name, t.code), &t);
+            report.text.push_str(&off_duty_nudge(actor));
+            Ok(report)
         }
-        TaskCmd::Assign { task, to } => {
+        TaskCmd::Assign { task, to, force } => {
             let actor = auth::require_identity(&identity, &ctx.project_id)?;
-            let t = tasks::assign(&mut conn, actor, task, to)?;
+            let t = tasks::assign(&mut conn, actor, task, to, *force)?;
             Ok(single_task_report(format!("{} 已指派给 {}", t.code, to), &t))
         }
         TaskCmd::Start { task } => {
             let actor = auth::require_identity(&identity, &ctx.project_id)?;
             let t = tasks::apply(&mut conn, actor, task, Op::Start, None)?;
-            Ok(single_task_report(format!("{} 开始执行 {}", actor.name, t.code), &t))
+            let mut report = single_task_report(format!("{} 开始执行 {}", actor.name, t.code), &t);
+            report.text.push_str(&off_duty_nudge(actor));
+            Ok(report)
         }
         TaskCmd::Block { task, reason } => {
             let actor = auth::require_identity(&identity, &ctx.project_id)?;
@@ -2007,6 +2144,16 @@ fn cmd_inbox(cli: &Cli) -> Result<Report> {
     let boxed = views::inbox(&conn, &actor)?;
 
     let mut text = format!("收件箱 · {}\n", actor.name);
+    if let Some(note) = actor.duty_note().filter(|_| actor.is_off_duty()) {
+        text.push_str(&format!("（你在下班状态：{note}；接着干就 team on）\n"));
+    }
+    // 欠账排最前面：这才是「事办完了没」，未读消息只是「消息到了没」
+    let debts = debt_block(&conn, &actor, 10, 5);
+    if !debts.is_empty() {
+        text.push_str(&debts);
+        // 欠条段自己不带尾换行，后面跟着的「未读消息」需要一行间隔
+        text.push('\n');
+    }
     text.push_str(&format!("\n未读消息 {}\n", boxed.pending_messages.len()));
     for msg in &boxed.pending_messages {
         text.push_str(&format!(
@@ -2066,16 +2213,28 @@ fn cmd_inbox(cli: &Cli) -> Result<Report> {
         }
     }
 
+    // 模式只在「和观测对不上」时说话：平时不占版面，真踩到人了才提醒一句
+    let (effective, locked, detection) = mode::effective(&conn, Some(&actor.id))?;
+    if let Some(hint) = mode::mismatch_hint(locked, &detection) {
+        text.push_str(&format!("\n\n{hint}"));
+    }
+
     Ok(Report {
         text: text.trim_end().to_string(),
         data: json!({
             "tasks": boxed.current_tasks,
             "participating_tasks": boxed.participating_tasks,
             "messages": boxed.pending_messages,
+            "open_threads": boxed.open_threads,
             "blocked": boxed.blocked,
             "notifications": boxed.notifications,
             "recent_events": boxed.recent_events,
             "open_pits": boxed.open_pits,
+            "mode": {
+                "stored": locked.as_str(),
+                "effective": effective.as_str(),
+                "review_default": effective.review_default(),
+            },
         }),
     })
 }
@@ -2103,12 +2262,145 @@ fn cmd_next(cli: &Cli) -> Result<Report> {
     Ok(Report { text, data: json!({ "suggestions": items }) })
 }
 
+/// 工作模式：项目级、软约束。这里只负责读和写这个开关，行为差异落在默认值上。
+fn cmd_mode(cli: &Cli, action: Option<&ModeCmd>) -> Result<Report> {
+    let ctx = project_ctx(cli)?;
+    let mut conn = open_db(&ctx)?;
+    let identity = auth::authenticate_optional(&conn, &ctx.project_id, cli.agent.as_deref())?;
+    let me = identity.as_ref().map(|actor| actor.id.clone());
+
+    match action {
+        Some(ModeCmd::Set { mode, reason }) => {
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let target = mode::Mode::parse(mode)?;
+            // 改成本来就是的值：不写事件。事件表只增不删，一句空转的
+            // 「auto → auto」会永久留在审计流里，纯噪音。
+            if mode::stored(&conn)? == target {
+                let (effective, locked, detection) = mode::effective(&conn, Some(&actor.id))?;
+                return Ok(Report {
+                    text: format!(
+                        "模式已经是 {}，没改\n{}",
+                        target.as_str(),
+                        mode::describe(effective, locked, &detection)
+                    ),
+                    data: json!({
+                        "previous": target.as_str(),
+                        "stored": locked.as_str(),
+                        "effective": effective.as_str(),
+                        "review_default": effective.review_default(),
+                        "evidence": detection.evidence,
+                        "changed": false,
+                    }),
+                });
+            }
+            let (previous, event_id) = mode::set(&mut conn, actor, target, reason)?;
+            let (effective, locked, detection) = mode::effective(&conn, Some(&actor.id))?;
+            let text = format!(
+                "模式: {} → {}\n{}",
+                previous.as_str(),
+                locked.as_str(),
+                mode::describe(effective, locked, &detection)
+            );
+            Ok(Report {
+                text,
+                data: json!({
+                    "previous": previous.as_str(),
+                    "stored": locked.as_str(),
+                    "effective": effective.as_str(),
+                    "review_default": effective.review_default(),
+                    "evidence": detection.evidence,
+                    "event_id": event_id,
+                }),
+            })
+        }
+        _ => {
+            let (effective, locked, detection) = mode::effective(&conn, me.as_deref())?;
+            Ok(Report {
+                text: mode::describe(effective, locked, &detection),
+                data: json!({
+                    "stored": locked.as_str(),
+                    "effective": effective.as_str(),
+                    "review_default": effective.review_default(),
+                    "evidence": detection.evidence,
+                    "hint": mode::mismatch_hint(locked, &detection),
+                }),
+            })
+        }
+    }
+}
+
+/// 下班：把「别给我派活」这件事落到库里，而不是留在聊天记录里。
+fn cmd_off(cli: &Cli, reason: Option<&str>) -> Result<Report> {
+    let ctx = project_ctx(cli)?;
+    let conn = open_db(&ctx)?;
+    let actor = authenticate(&conn, &ctx, cli)?;
+    let reason = reason.unwrap_or("").trim().to_string();
+
+    match agents::set_off(&conn, &actor, &reason)? {
+        None => Ok(Report {
+            text: format!(
+                "{} 已经在岗外了（{}）。要回来就 team on\n",
+                actor.name,
+                actor.duty_note().unwrap_or_else(|| "已下班".to_string())
+            ),
+            data: json!({ "agent": actor.name, "off_duty": true, "changed": false }),
+        }),
+        Some((event_id, since)) => {
+            let mut text = format!("{} 下班了", actor.name);
+            if !reason.is_empty() {
+                text.push_str(&format!("，原因：{reason}"));
+            }
+            text.push('\n');
+            text.push_str("别人不会再给你派活；手上没交的卡还在你名下，走之前该交的交、该留交接的留。\n");
+            text.push_str("回来时 team on。");
+            Ok(Report {
+                text,
+                data: json!({
+                    "agent": actor.name,
+                    "off_duty": true,
+                    "since": since,
+                    "reason": if reason.is_empty() { json!(null) } else { json!(reason) },
+                    "event_id": event_id,
+                }),
+            })
+        }
+    }
+}
+
+/// 上班：只清标记，不动任务与消息——那些是事实，不该被状态变化抹掉。
+fn cmd_on(cli: &Cli) -> Result<Report> {
+    let ctx = project_ctx(cli)?;
+    let conn = open_db(&ctx)?;
+    let actor = authenticate(&conn, &ctx, cli)?;
+
+    match agents::set_on(&conn, &actor)? {
+        None => Ok(Report {
+            text: format!("{} 本来就在岗\n", actor.name),
+            data: json!({ "agent": actor.name, "off_duty": false, "changed": false }),
+        }),
+        Some(event_id) => {
+            let held = conn.query_row(
+                "SELECT COUNT(*) FROM tasks WHERE assignee = ?1 AND status IN ('claimed','in_progress')",
+                rusqlite::params![actor.id],
+                |r| r.get::<_, i64>(0),
+            )?;
+            let mut text = format!("{} 回来了，可以接活。", actor.name);
+            if held > 0 {
+                text.push_str(&format!("你名下还有 {held} 张没交的卡，先接着干。"));
+            }
+            Ok(Report {
+                text,
+                data: json!({ "agent": actor.name, "off_duty": false, "event_id": event_id, "open_tasks": held }),
+            })
+        }
+    }
+}
+
 fn cmd_context(cli: &Cli, task: Option<&str>, budget: Option<usize>) -> Result<Report> {
     let ctx = project_ctx(cli)?;
     let conn = open_db(&ctx)?;
     let actor = authenticate(&conn, &ctx, cli)?;
     let (text, budget_report) = views::context(&conn, &ctx.root, &actor, task, budget)?;
-
     let mut out = text.clone();
     if let Some(limit) = budget_report.limit {
         out.push_str(&format!(
@@ -2208,20 +2500,53 @@ fn read_body(body: Option<&str>, what: &str) -> Result<String> {
     }
 }
 
+/// 结论翻成人话；没有结论就是空串，别在行尾留个空括号
+fn verdict_word(verdict: Option<&str>) -> &'static str {
+    match verdict {
+        Some("approved") => "  ⟨通过⟩",
+        Some("changes_requested") => "  ⟨要改⟩",
+        Some("comment") => "  ⟨评论⟩",
+        Some(_) => "  ⟨结论?⟩",
+        None => "",
+    }
+}
+
 fn message_line(msg: &messages::Message) -> String {
     let from = msg.from_name.clone().unwrap_or_else(|| msg.from_agent.clone());
     let to = msg.to_name.clone().unwrap_or_else(|| msg.to_agent.clone());
     let task = msg.task_code.clone().unwrap_or_else(|| "-".to_string());
+    // 未闭环要看得见：这是「谁还欠着谁」的唯一提示
+    let open = if msg.closed_at.is_some() {
+        ""
+    } else if msg.replied_at.is_none() {
+        " ·未闭环"
+    } else {
+        ""
+    };
     format!(
-        "{:<8} {:<12} {} → {:<14} [{:<6}] {:<10} {}",
-        msg.code, msg.msg_type, from, to, msg.status, task, msg.subject
+        "{:<8} {:<12} {} → {:<14} [{:<6}] {:<10} {}{}{}",
+        msg.code,
+        msg.msg_type,
+        from,
+        to,
+        msg.status,
+        task,
+        msg.subject,
+        verdict_word(msg.verdict.as_deref()),
+        open
     )
 }
 
 fn message_report(lead: String, msg: &messages::Message) -> Report {
     let mut text = format!("{lead}\n{}", message_line(msg));
+    if let Some(expects) = &msg.expects {
+        text.push_str(&format!("\n  他要：{expects}"));
+    }
     if !msg.body.is_empty() {
         text.push_str(&format!("\n  {}", msg.body.replace('\n', "\n  ")));
+    }
+    if let Some(reason) = &msg.decline_reason {
+        text.push_str(&format!("\n  拒绝理由：{reason}"));
     }
     Report { text, data: json!({ "message": msg }) }
 }
@@ -2232,9 +2557,9 @@ fn cmd_msg(cli: &Cli, cmd: &MsgCmd) -> Result<Report> {
     let actor = authenticate(&conn, &ctx, cli)?;
 
     match cmd {
-        MsgCmd::Send { to, msg_type, task, subject, body } => {
+        MsgCmd::Send { to, msg_type, task, subject, body, verdict, expects } => {
             let body = read_body(body.as_deref(), "消息正文")?;
-            let msg = messages::send(
+            let outcome = messages::send(
                 &mut conn,
                 &actor,
                 to,
@@ -2242,8 +2567,23 @@ fn cmd_msg(cli: &Cli, cmd: &MsgCmd) -> Result<Report> {
                 task.as_deref(),
                 subject,
                 &body,
+                verdict.as_deref(),
+                expects.as_deref(),
             )?;
-            Ok(message_report(format!("已发送 {}", msg.code), &msg))
+            let msg = outcome.message;
+            let mut report = message_report(format!("已发送 {}", msg.code), &msg);
+            if let Some(note) = outcome.note {
+                report.text.push_str(&format!("\n{note}"));
+            }
+            if msg.expects.is_none() && expects.is_none() && matches!(
+                msg.msg_type.as_str(),
+                "request" | "question" | "blocker" | "review"
+            ) {
+                report.text.push_str(
+                    "\n提示：加 --expects \"我要他回什么\" 能让对方一次答到点上，少一轮来回",
+                );
+            }
+            Ok(report)
         }
         MsgCmd::List { unread, task } => {
             let items = messages::list(&conn, &actor, *unread, task.as_deref())?;
@@ -2286,16 +2626,27 @@ fn cmd_msg(cli: &Cli, cmd: &MsgCmd) -> Result<Report> {
                 "\n\n状态 {status} · 发出 {} · 回复 {replied}",
                 util::ago(m.created_at)
             ));
+            if let Some(verdict) = &m.verdict {
+                text.push_str(&format!("\n结论 {verdict}"));
+            }
             Ok(Report { text, data: json!({ "message": m }) })
         }
-        MsgCmd::Reply { msg, body } => {
+        MsgCmd::Reply { msg, body, verdict } => {
             let body = read_body(body.as_deref(), "消息正文")?;
-            let reply = messages::reply(&mut conn, &actor, msg, &body)?;
+            let reply = messages::reply(&mut conn, &actor, msg, &body, verdict.as_deref())?;
             Ok(message_report(format!("已回复 {}", msg), &reply))
         }
         MsgCmd::Ack { msg } => {
             let updated = messages::ack(&mut conn, &actor, msg)?;
             Ok(message_report(format!("已确认收到 {}", updated.code), &updated))
+        }
+        MsgCmd::Decline { msg, reason } => {
+            let updated = messages::decline(&mut conn, &actor, msg, reason)?;
+            Ok(message_report(format!("已拒绝 {}", updated.code), &updated))
+        }
+        MsgCmd::Close { msg } => {
+            let updated = messages::close(&mut conn, &actor, msg)?;
+            Ok(message_report(format!("已结案 {}", updated.code), &updated))
         }
         MsgCmd::Resolve { msg } => {
             let updated = messages::resolve(&mut conn, &actor, msg)?;
@@ -2328,10 +2679,11 @@ fn parse_duration(raw: &str) -> Result<std::time::Duration> {
 fn cmd_event(cli: &Cli, cmd: &EventCmd) -> Result<Report> {
     let ctx = project_ctx(cli)?;
     let conn = open_db(&ctx)?;
-    // 事件流是公开档案：有身份就顺带给游标，没有也能读
+    // 事件流是公开档案：有身份就顺带给游标，没有也能读。
+    // 这里给的是「不过滤」那条游标，`wait` 按过滤条件各记各的，别拿错了。
     let identity = auth::authenticate_optional(&conn, &ctx.project_id, cli.agent.as_deref())?;
     let cursor = match &identity {
-        Some(actor) => wait::read_cursor(&conn, &actor.id)?,
+        Some(actor) => wait::read_cursor(&conn, &actor.id, "")?,
         None => 0,
     };
 
@@ -2413,7 +2765,7 @@ fn cmd_wait(
 
     let cursor = match from_cursor {
         Some(value) => value,
-        None => wait::read_cursor(&conn, &actor.id)?,
+        None => wait::read_cursor(&conn, &actor.id, &filter.key())?,
     };
     drop(conn);
 
@@ -2445,14 +2797,26 @@ fn cmd_wait(
     let outcome = wait::wait(&db_path, &actor.id, cursor, &filter, timeout, interval)?;
 
     let conn = db::open_readonly(&db_path)?;
+    // 过滤条件的游标是独立的：不说明白，Agent 会以为「换个 --task 怎么又收到旧事件」
+    let scope = if outcome.filter_key.is_empty() {
+        String::new()
+    } else {
+        format!("（游标键 {}，与不过滤的游标分开记）", outcome.filter_key)
+    };
     let text = format!(
-        "{}\n游标推进: {} → {}",
+        "{}\n游标推进{}: {} → {}",
         wait::describe(&conn, &outcome.event),
+        scope,
         cursor,
         outcome.cursor
     );
     Ok(Report {
         text,
-        data: json!({"event": outcome.event, "previous_cursor": cursor, "cursor": outcome.cursor}),
+        data: json!({
+            "event": outcome.event,
+            "previous_cursor": cursor,
+            "cursor": outcome.cursor,
+            "filter_key": outcome.filter_key,
+        }),
     })
 }

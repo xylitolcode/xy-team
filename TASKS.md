@@ -1,8 +1,8 @@
-<!-- team-cli-docs v3 · schema v5 · 自动生成，请勿手改 -->
+<!-- team-cli-docs v9 · schema v10 · 自动生成，请勿手改 -->
 
 # xy-team · 任务看板
 
-自动生成于 2026-12-11 16:12 UTC · 数据源 `.agent-team/state/team.db`
+自动生成于 2026-12-11 19:47 UTC · 数据源 `.agent-team/state/team.db`
 
 > 这个文件由 `team` CLI 生成，改它没用：任何写命令都会整份重写。
 > 要动任务请用 `team task ...`，看板会跟着更新。
@@ -29,7 +29,7 @@
 
 | 名字 | 平台 | 角色 | 状态 | 最近活跃 |
 |:--|:--|:--|:--|--:|
-| human | — | human | offline | 25m 前 |
+| human | — | human | offline | 1h 前 |
 | main-agent | — | backend | offline | 1d 前 |
 
 ## 📌 已定决策
@@ -41,4 +41,4 @@
 
 ---
 
-<sub>项目 ID `4eea2f2e-1149-41d3-9a3f-e7da9734b9d9` · schema v5 · `team render` 可手工重算本文件</sub>
+<sub>项目 ID `4eea2f2e-1149-41d3-9a3f-e7da9734b9d9` · schema v10 · `team render` 可手工重算本文件</sub>

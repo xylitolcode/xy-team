@@ -47,6 +47,25 @@ pub fn apply_pragmas(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// 唤醒文件的路径：和库放一起，`state/wake`
+pub fn wake_path(db_path: &Path) -> std::path::PathBuf {
+    db_path.parent().unwrap_or_else(|| Path::new(".")).join("wake")
+}
+
+/// 有事件落库就摸一下唤醒文件。
+///
+/// `wait` 靠它的 mtime 变化提前醒来，不必等满一个轮询周期。用文件而不是队列/管道，
+/// 是因为它天然跨进程、崩溃即失效、不需要清理：最坏情况就是「这次没提前醒」，
+/// 退化成按 interval 轮询，不会丢事件。
+pub fn touch_wake(db_path: &Path) {
+    let path = wake_path(db_path);
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+}
+
 pub fn table_names(conn: &Connection) -> Result<Vec<String>> {
     let mut stmt = conn.prepare(
         "SELECT name FROM sqlite_master

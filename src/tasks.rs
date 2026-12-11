@@ -712,6 +712,7 @@ pub fn assign(
     actor: &Agent,
     reference: &str,
     to_name: &str,
+    force: bool,
 ) -> Result<Task> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let task = get(&tx, reference)?;
@@ -732,6 +733,20 @@ pub fn assign(
     let target = agents::find_by_name(&tx, to_name)?.ok_or_else(|| {
         AppError::new(ErrorCode::AgentNotFound, format!("Agent {to_name} 不存在"))
     })?;
+
+    // 下班是明确的声明，不是缺省：声明了不接活还把卡塞过去，等于让卡烂在他名下。
+    // 默认拒绝，`--force` 覆盖（「派给他，明天他上班再干」是合理场景）。
+    if target.is_off_duty() && !force {
+        let note = target.duty_note().unwrap_or_else(|| "已下班".to_string());
+        return Err(AppError::new(
+            ErrorCode::AgentOffDuty,
+            format!(
+                "{}（{note}），不给他派活；确实要派就加 --force，卡会挂在他名下等到他上班",
+                target.name
+            ),
+        )
+        .with_details(json!({"agent": target.name, "off_duty_at": target.off_duty_at, "reason": target.off_duty_reason})));
+    }
 
     if let (Some(required), mine) = (&task.role, target.role.as_deref()) {
         if Some(required.as_str()) != mine {

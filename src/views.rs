@@ -8,16 +8,170 @@ use crate::util::ago;
 use rusqlite::{params, Connection};
 use serde::Serialize;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Inbox {
     pub current_tasks: Vec<Task>,
     pub participating_tasks: Vec<Task>,
     pub pending_messages: Vec<Message>,
+    /// 我欠别人的回复 / 别人欠我的回复，按线程聚合
+    pub open_threads: Vec<OpenThread>,
     pub notifications: Vec<Notice>,
     pub blocked: Vec<Task>,
     pub recent_events: Vec<Notice>,
     /// 还没填的坑，全员共享，顺手带进收件箱
     pub open_pits: Vec<crate::pits::Pit>,
+}
+
+/// 一条还没闭环的会话线程。
+///
+/// 这是整个「沟通」功能的支点：`acknowledged` 只说明「我念过这条」，
+/// 念过不等于办完。欠条把「事没办」变成账本上的一行，于是 Agent 不需要
+/// 记得回来收 —— 它跑的任意一条命令都会把它顶到眼前。
+#[derive(Debug, Clone, Serialize)]
+pub struct OpenThread {
+    /// owed（我欠）| waiting（我在等）
+    pub role: String,
+    pub peer: String,
+    pub subject: String,
+    /// 线程里的消息条数
+    pub count: i64,
+    /// 直接 reply / decline 的目标（欠条是最老的那条，等待是最新的那条）
+    pub reply_to: String,
+    pub oldest_at: i64,
+    pub newest_at: i64,
+    pub task_code: Option<String>,
+    /// 对方当初说要什么
+    pub expects: Option<String>,
+}
+
+impl OpenThread {
+    pub fn is_owed(&self) -> bool {
+        self.role == "owed"
+    }
+}
+
+/// 会产生欠条的消息类型：被提问、被交办、被要求审查、被拦住了。
+///
+/// `response` / `notification` 不产生欠条 —— 别人回你一句「我倾向 B」，你不欠他什么。
+/// 否则每一轮闲聊都会留一条永远挂着、谁也不欠的账，欠条就变成了噪音。
+const ASK_TYPES: &[&str] = &["request", "question", "blocker", "review", "handoff"];
+
+struct ThreadRow {
+    code: String,
+    root: String,
+    to: String,
+    from_name: Option<String>,
+    to_name: Option<String>,
+    msg_type: String,
+    subject: String,
+    created_at: i64,
+    expects: Option<String>,
+    task_code: Option<String>,
+}
+
+/// 未闭环会话，按线程根聚合。
+///
+/// 判定只看**线程里最新的一条**：它是询问类、且没结案，就产生一张欠条 ——
+/// 发件人是我就算「我在等」，收件人是我就算「我欠着」。回一句 `response`
+/// 就把这条线静下来了，不需要谁再去点「已处理」。
+pub fn open_threads(conn: &Connection, actor: &Agent) -> Result<Vec<OpenThread>> {
+    let mut stmt = conn.prepare(
+        "SELECT m.code, COALESCE(m.root_id, m.id), m.to_agent,
+                (SELECT name FROM agents WHERE agents.id = m.from_agent) AS from_name,
+                (SELECT name FROM agents WHERE agents.id = m.to_agent) AS to_name,
+                m.type, m.subject, m.created_at, m.expects,
+                (SELECT code FROM tasks WHERE tasks.id = m.task_id) AS task_code
+           FROM messages m
+          WHERE (m.to_agent = ?1 OR m.from_agent = ?1)
+            AND m.closed_at IS NULL
+            AND m.status NOT IN ('resolved', 'closed')
+          ORDER BY m.created_at ASC, m.code ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![actor.id], |row| {
+            Ok(ThreadRow {
+                code: row.get(0)?,
+                root: row.get(1)?,
+                to: row.get(2)?,
+                from_name: row.get(3)?,
+                to_name: row.get(4)?,
+                msg_type: row.get(5)?,
+                subject: row.get(6)?,
+                created_at: row.get(7)?,
+                expects: row.get(8)?,
+                task_code: row.get(9)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: std::collections::HashMap<String, Vec<ThreadRow>> =
+        std::collections::HashMap::new();
+    for row in rows {
+        if !groups.contains_key(&row.root) {
+            order.push(row.root.clone());
+        }
+        groups.entry(row.root.clone()).or_default().push(row);
+    }
+
+    let mut out: Vec<OpenThread> = Vec::new();
+    for root in order {
+        let group = match groups.remove(&root) {
+            Some(group) => group,
+            None => continue,
+        };
+        // 只有最新的那条算数：它被回了，这条线就静了
+        let anchor = match group.last() {
+            Some(last) => last,
+            None => continue,
+        };
+        if !ASK_TYPES.contains(&anchor.msg_type.as_str()) {
+            continue;
+        }
+        let role = if anchor.to == actor.id { "owed" } else { "waiting" };
+        let peer = if role == "owed" {
+            anchor.from_name.clone()
+        } else {
+            anchor.to_name.clone()
+        }
+        .unwrap_or_else(|| "?".to_string());
+        // 线程总轮数要单独数：结果集只含未结案的行，规模不等于往来次数
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE COALESCE(root_id, id) = ?1",
+                params![root],
+                |r| r.get(0),
+            )
+            .unwrap_or(group.len() as i64);
+        out.push(OpenThread {
+            role: role.to_string(),
+            peer,
+            subject: anchor.subject.clone(),
+            count,
+            reply_to: anchor.code.clone(),
+            oldest_at: anchor.created_at,
+            newest_at: anchor.created_at,
+            task_code: anchor.task_code.clone(),
+            expects: anchor.expects.clone(),
+        });
+    }
+
+    // 欠我的排在前面，同档里最老的先处理
+    out.sort_by(|a, b| {
+        let rank = |t: &OpenThread| if t.is_owed() { 0 } else { 1 };
+        (rank(a), a.oldest_at).cmp(&(rank(b), b.oldest_at))
+    });
+    Ok(out)
+}
+
+/// 互等检测：我等的这个人，正好也在等我。两边都挂住就是死锁，谁都不会动。
+pub fn mutual_waits(threads: &[OpenThread]) -> Vec<String> {
+    let owed: Vec<&str> = threads.iter().filter(|t| t.is_owed()).map(|t| t.peer.as_str()).collect();
+    threads
+        .iter()
+        .filter(|t| !t.is_owed() && owed.contains(&t.peer.as_str()))
+        .map(|t| t.peer.clone())
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -40,27 +194,60 @@ fn my_open_tasks(conn: &Connection, actor: &Agent) -> Result<Vec<Task>> {
 }
 
 fn notices(conn: &Connection, actor: &Agent, limit: i64) -> Result<Vec<Notice>> {
-    let mut stmt = conn.prepare(
+    collect_notices(conn, actor, None, limit)
+}
+
+/// 只取还没投递过的。`status` 由 `events::acknowledge_*` 维护：
+/// `wait` 拿到一条、命令尾巴带出一条，都算投递过。
+fn unhandled_notices(conn: &Connection, actor: &Agent, limit: i64) -> Result<Vec<Notice>> {
+    collect_notices(conn, actor, Some("pending"), limit)
+}
+
+fn collect_notices(
+    conn: &Connection,
+    actor: &Agent,
+    status: Option<&str>,
+    limit: i64,
+) -> Result<Vec<Notice>> {
+    let mut sql = String::from(
         "SELECT e.id, e.type, e.entity_id, e.created_at
          FROM notifications n JOIN events e ON e.id = n.event_id
-         WHERE n.recipient = ?1
-         ORDER BY e.id DESC LIMIT ?2",
-    )?;
-    let rows = stmt.query_map(params![actor.id, limit], |row| {
-        let event_type: String = row.get(1)?;
-        Ok(Notice {
-            event_id: row.get(0)?,
-            summary: format!("{event_type} · {}", ago(row.get::<_, i64>(3)?)),
-            event_type,
-            entity_id: row.get(2)?,
-            created_at: row.get(3)?,
-        })
-    })?;
+         WHERE n.recipient = ?1",
+    );
+    if status.is_some() {
+        sql.push_str(" AND n.status = ?2 ORDER BY e.id DESC LIMIT ?3");
+    } else {
+        sql.push_str(" ORDER BY e.id DESC LIMIT ?2");
+    }
+    let mut stmt = conn.prepare(&sql)?;
+    let limit = limit.max(0);
     let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
+    match status {
+        Some(s) => {
+            let rows = stmt.query_map(params![actor.id, s, limit], notice_row)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        None => {
+            let rows = stmt.query_map(params![actor.id, limit], notice_row)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
     }
     Ok(out)
+}
+
+fn notice_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Notice> {
+    let event_type: String = row.get(1)?;
+    Ok(Notice {
+        event_id: row.get(0)?,
+        summary: format!("{event_type} · {}", ago(row.get::<_, i64>(3)?)),
+        event_type,
+        entity_id: row.get(2)?,
+        created_at: row.get(3)?,
+    })
 }
 
 pub fn inbox(conn: &Connection, actor: &Agent) -> Result<Inbox> {
@@ -71,25 +258,11 @@ pub fn inbox(conn: &Connection, actor: &Agent) -> Result<Inbox> {
         .filter(|t| t.assignee.as_deref() != Some(actor.id.as_str()))
         .collect();
     let pending_messages = messages::list(conn, actor, true, None)?;
+    let open_threads = open_threads(conn, actor)?;
     let blocked = current_tasks.iter().filter(|t| t.status == "blocked").cloned().collect();
     let all = notices(conn, actor, 10)?;
-    let unhandled: Vec<Notice> = {
-        let mut out = Vec::new();
-        for notice in &all {
-            let handled: bool = conn
-                .query_row(
-                    "SELECT status FROM notifications WHERE event_id = ?1 AND recipient = ?2",
-                    params![notice.event_id, actor.id],
-                    |r| r.get::<_, String>(0),
-                )
-                .map(|s| s != "pending")
-                .unwrap_or(false);
-            if !handled {
-                out.push(notice.clone());
-            }
-        }
-        out
-    };
+    // 未处理的直接由 status 判定，不再逐条回查——通知的「已读」只有这一个真相
+    let unhandled = unhandled_notices(conn, actor, 10)?;
     let recent_events = all.into_iter().take(5).collect();
     // 坑对所有人都开着，收件箱里给个近况，省得每条命令都去独立查
     let open_pits = crate::pits::list(conn, Some("open"), None)?
@@ -101,6 +274,7 @@ pub fn inbox(conn: &Connection, actor: &Agent) -> Result<Inbox> {
         current_tasks,
         participating_tasks,
         pending_messages,
+        open_threads,
         notifications: unhandled,
         blocked,
         recent_events,
@@ -166,13 +340,20 @@ pub fn next_steps(conn: &Connection, actor: &Agent) -> Result<Vec<Suggestion>> {
         });
     }
 
-    for msg in messages::list(conn, actor, true, None)?.into_iter().filter(|m| {
-        m.msg_type == "request" || m.msg_type == "question" || m.msg_type == "blocker"
-    }) {
+    for thread in open_threads(conn, actor)?.into_iter().filter(|t| t.is_owed()) {
         out.push(Suggestion {
             kind_of: "reply".into(),
-            label: format!("回复 {}", msg.code),
-            detail: format!("来自 {}：{}", msg.from_name.unwrap_or_default(), msg.subject),
+            label: format!("回复 {}", thread.reply_to),
+            detail: format!(
+                "来自 {}：{}{}",
+                thread.peer,
+                thread.subject,
+                thread
+                    .expects
+                    .as_deref()
+                    .map(|e| format!("（他要：{e}）"))
+                    .unwrap_or_default()
+            ),
         });
     }
 
@@ -408,4 +589,104 @@ pub fn context(
 
     let used = estimate_tokens(&text);
     Ok((text, Budget { limit, used, truncated, dropped }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn db() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::migrate::migrate(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO agents (id, name, role, capabilities, status, token_hash, last_seen_at, created_at)
+             VALUES ('a1', '甲', 'backend', '[]', 'idle', 'h1', 0, 0),
+                    ('a2', '乙', 'reviewer', '[]', 'idle', 'h2', 0, 0)",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    fn agent(conn: &Connection, id: &str) -> Agent {
+        crate::agents::find_by_id(conn, id).unwrap().unwrap()
+    }
+
+    /// 插一条消息。`root` 为 None 表示它是线程根。
+    fn msg(
+        conn: &Connection,
+        id: &str,
+        code: &str,
+        from: &str,
+        to: &str,
+        msg_type: &str,
+        created_at: i64,
+        root: Option<&str>,
+    ) {
+        let root = root.unwrap_or(id);
+        conn.execute(
+            "INSERT INTO messages (id, code, from_agent, to_agent, type, subject, body, status,
+                                   created_at, root_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, 's', 'b', 'pending', ?6, ?7)",
+            params![id, code, from, to, msg_type, created_at, root],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn debt_ranks_owed_first_then_oldest() {
+        let conn = db();
+        // 乙 欠 甲 的两条提问：一条早、一条晚
+        msg(&conn, "m1", "MSG-001", "a2", "a1", "request", 1_000, None);
+        msg(&conn, "m2", "MSG-002", "a2", "a1", "question", 2_000, None);
+        // 甲 也欠 乙 一条
+        msg(&conn, "m3", "MSG-003", "a1", "a2", "review", 1_500, None);
+
+        let mine = open_threads(&conn, &agent(&conn, "a1")).unwrap();
+        assert_eq!(mine.len(), 3);
+        assert_eq!(mine[0].reply_to, "MSG-001", "欠得最久的排最前面");
+        assert_eq!(mine[1].reply_to, "MSG-002");
+        assert!(mine[0].is_owed() && mine[1].is_owed());
+        assert_eq!(mine[2].reply_to, "MSG-003", "自己发出去的排最后");
+        assert!(!mine[2].is_owed());
+        assert_eq!(mine[2].peer, "乙");
+    }
+
+    #[test]
+    fn response_is_not_a_debt() {
+        let conn = db();
+        msg(&conn, "m1", "MSG-001", "a2", "a1", "request", 1_000, None);
+        // 甲 回的是一句话（response），不是新问题 —— 这条线该静下来
+        msg(&conn, "m2", "MSG-002", "a1", "a2", "response", 2_000, Some("m1"));
+
+        assert!(open_threads(&conn, &agent(&conn, "a1")).unwrap().is_empty());
+        assert!(open_threads(&conn, &agent(&conn, "a2")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn closed_thread_stops_owing() {
+        let conn = db();
+        msg(&conn, "m1", "MSG-001", "a2", "a1", "request", 1_000, None);
+        conn.execute("UPDATE messages SET status = 'closed', closed_at = 1", []).unwrap();
+
+        assert!(open_threads(&conn, &agent(&conn, "a1")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn mutual_wait_lists_the_peer_once() {
+        let conn = db();
+        msg(&conn, "m1", "MSG-001", "a2", "a1", "request", 1_000, None);
+        msg(&conn, "m2", "MSG-002", "a1", "a2", "request", 2_000, None);
+
+        let threads = open_threads(&conn, &agent(&conn, "a1")).unwrap();
+        assert_eq!(mutual_waits(&threads), vec!["乙".to_string()]);
+    }
+
+    #[test]
+    fn notification_type_never_owes() {
+        let conn = db();
+        msg(&conn, "m1", "MSG-001", "a2", "a1", "notification", 1_000, None);
+        assert!(open_threads(&conn, &agent(&conn, "a1")).unwrap().is_empty());
+    }
 }

@@ -28,7 +28,8 @@
 12. 测试要求
 13. 验收标准
 14. Sprint 计划
-15. 与初稿的差异
+15. 协同模式与上下班（Agent 执行规范）
+16. 与初稿的差异
 
 ---
 
@@ -234,8 +235,9 @@ team update apply --manifest x.json  # 走本地清单，离线用
 | name | TEXT | 项目名称 |
 | root_path | TEXT | 项目根目录绝对路径 |
 | created_at | INTEGER | 创建时间 |
+| mode | TEXT | 工作模式：`auto`（默认）/ `concurrent` / `sequential` / `solo`（schema v8） |
 
-单行表。
+单行表。`mode` 是**软约束**，不参与权限判断，只影响默认值与提示（见 15 章）。
 
 ## 4.2 agents
 
@@ -247,17 +249,22 @@ team update apply --manifest x.json  # 走本地清单，离线用
 | role | TEXT | 当前角色 |
 | capabilities | TEXT | JSON 数组 |
 | status | TEXT | 当前状态 |
+| off_duty_at | INTEGER | 下班时刻；NULL 表示在岗（schema v9） |
+| off_duty_reason | TEXT | 下班原因，一句话 |
 | token_hash | TEXT | 凭证 SHA-256（十六进制） |
 | last_seen_at | INTEGER | 最后交互时间 |
 | created_at | INTEGER | 创建时间 |
 
-`name` 加唯一索引。状态：`idle` / `working` / `blocked` / `waiting` / `offline`。
+`name` 加唯一索引。状态：`idle` / `working` / `blocked` / `waiting` / `offline`，
+查询侧还会多出一个 `off`。
 
 **身份是两层。** `name` 是用户起的名字（“你叫老金，加入这个项目”），`platform` 是它跑在哪个客户端。两者分开存的好处：同一个人换平台不改名字，两个平台上的同一个花名也可能并存（`name` 唯一，所以不能真并存——要区分就换名字）。终端里统一显示成 `老金 (doubao)`。
 
 `name` 允许中文等非 ASCII 字符（1~32 个字符），只挡掉空白与 `/ \ : * ? " < > | .` 这些会破坏路径或终端输出的字符；`platform` 限定小写字母、数字和 `- _ .`。
 
 **`offline` 是推导值，不是系统判定死亡。** 每次命令执行都刷新 `last_seen_at`；超过阈值（默认 900 秒）在查询结果里显示为 `offline`，数据库不写入该值。
+
+**`off`（下班）是另一个维度，不在 `status` 的枚举里。** 它回答的是「接不接活」，由 `off_duty_at` 表达：非 NULL 即下班，与 `status` 正交——一个人可以下班但手上仍有 `in_progress` 的卡。展示时优先级是**意愿 > 观测 > 自报**：`off` → `offline` → `status`。为什么不合进 `status`：`status` 有推导值（`offline`）、有观测语义（`working`），而下班是明确声明且要带时间和原因，混在一起就分不清「他真的说了下班」和「他只是没开窗口」。
 
 ## 4.3 tasks
 
@@ -338,12 +345,61 @@ SELECT 1 FROM reach WHERE id = :task_id;
 | subject | TEXT | 主题 |
 | body | TEXT | 正文 |
 | status | TEXT | 见下 |
+| verdict | TEXT | schema v7 新增：`approved` / `changes_requested` / `comment`，可空 |
+| expects | TEXT | schema v10 新增：发问时声明「我要你回什么」，一句话，可空 |
+| root_id | TEXT | schema v10 新增：线程根，回复链聚成一条 |
+| closed_at | INTEGER | schema v10 新增：真正结案的时刻。NULL = 还没结案 |
+| decline_reason | TEXT | schema v10 新增：明确拒绝的原因 |
 | parent_id | TEXT | 被回复的消息 |
 | created_at | INTEGER | 创建时间 |
 | replied_at | INTEGER | 回复时间 |
 
 类型：`request` / `question` / `response` / `notification` / `blocker` / `handoff` / `review`。
 状态：`pending` / `acknowledged` / `resolved` / `closed`。
+
+`verdict` 是给审查用的**机器可读结论**。结论写在 body 里，读的一方只能用自然语言猜
+「过了没有」，多 Agent 串联时这一层猜测会把错误放大；单独一列，程序能直接判分支。
+列上有 CHECK 约束，取值只能是那三个（或 NULL）。
+
+状态机约束（schema v7 起）：
+
+- `reply` 只在 `pending` / `acknowledged` 的会话上允许；`resolved` / `closed` 拒绝，报
+  `MESSAGE_STATE_INVALID`，要接着说就新发一条。
+- `reply` 本身证明「读过了」，原消息若还是 `pending` 就地置为 `acknowledged`。
+- `ack` 只有收件人能发；`resolve` 双方都能发。
+
+### 闭环与欠条（schema v10）
+
+`acknowledged` 只表示「我念过这条」，不表示「我办完了」。这两个语义必须分开，否则会出现
+最坏的情况：收件人看到消息、准备回、上下文被压缩或进程崩了 —— **游标已经推进，这条再也不
+会出现，事却没办，账本上没有任何痕迹**。用户于是被迫在中间问「他回了吗」。
+
+所以另立一个维度：`closed_at`（NULL = 未结案），由这几条路径写入：
+
+| 动作 | status | closed_at | 谁可以 |
+|---|---|---|---|
+| `msg reply` | 原消息 `pending → acknowledged` | 不写 | 会话双方 |
+| `msg decline --reason "..."` | `closed` | 写 | **只有收件人** |
+| `msg resolve` | `resolved` | 写 | 会话双方 |
+| `msg close` | `closed` | 写 | 会话双方 |
+| `msg ack` | `acknowledged` | **不写** | 只有收件人 |
+
+由此派生两个视图，`team inbox` 第一屏和每条命令的尾巴都用它。**判定只看线程里最新的一条**：
+
+- **欠条（`📌 等你回`）**：最新一条是我收到的 `request` / `question` / `blocker` / `review` / `handoff`，
+  且未结案。这是我欠别人的一个答复。
+- **等待（`⏳ 你在等`）**：最新一条是我发出的同类消息。别人欠我一个答复，我不用做事，只看进度。
+
+`response` / `notification` 不产生欠条 —— 别人回一句「我倾向 B」，你不欠他什么。否则每轮闲聊都会
+留一条谁也不欠的账，欠条就变成噪音了。
+
+推论：**追问要新发一条 `request`，不要塞在 `reply` 的正文里**。`reply` 恒为 `response`，
+塞在里面的问题不会产生欠条，就会烂掉。
+
+线程聚合靠 `root_id`（`COALESCE(root_id, id)`），`open_threads[].count` 是整个线程的往来条数。
+
+欠条的意义不是「更细的状态」，是**不依赖 Agent 自觉**：它跑的任意一条命令，尾巴都会重念一遍
+还没闭环的事。上下文压缩掉的记忆，由账本替它记着。
 
 V1 只做一对一，不支持群聊。
 
@@ -401,15 +457,31 @@ BEGIN SELECT RAISE(ABORT, 'events is append-only'); END;
 
 一个事件可对多个接收者生成通知。索引 `(recipient, status)`。
 
-## 4.9 agent_event_cursors（初稿缺失）
+## 4.9 agent_event_cursors（schema v6 起带 filter_key）
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | agent_id | TEXT | Agent id |
-| last_event_id | INTEGER | 已读到的最大事件 id |
+| filter_key | TEXT | 过滤条件键，空串表示"不过滤" |
+| last_event_id | INTEGER | 该过滤条件下已读到的最大事件 id |
 | updated_at | INTEGER | 更新时间 |
 
-主键 `(agent_id)`。**这是 `wait` 的基础**，初稿的 5.x 里没有这张表，必须补上。
+主键 `(agent_id, filter_key)`。**这是 `wait` 的基础**，初稿的 5.x 里没有这张表，必须补上。
+
+v6 之前主键只有 `agent_id`，一个 Agent 一条游标。实测发现这样会丢事件：
+`wait --task TASK-001` 命中一条就把唯一的游标推到那条，中间那些不匹配该过滤的
+消息、别的任务的事全被跳过，此后再也读不到——盯一个任务就等于聋了。
+`filter_key` 由 `Filter::key()` 生成，段序固定：
+
+| 过滤条件 | filter_key |
+|---|---|
+| 不过滤 | `""` |
+| `--from <id>` | `from:<agent-id>` |
+| `--task <id>` | `task:<task-id>` |
+| `--event <TYPE>` | `ev:<TYPE>` |
+| 组合 | 按上面顺序用 `\|` 连接 |
+
+迁移时旧行一律落到 `filter_key = ''`，升级不丢进度。
 
 ## 4.10 idempotency（初稿缺失）
 
@@ -602,6 +674,7 @@ WHERE id=? AND status='available';
 
 ```text
 AGENT_JOINED  AGENT_ROLE_CLAIMED  AGENT_STATUS_CHANGED
+AGENT_OFF_DUTY  AGENT_ON_DUTY
 
 TASK_CREATED  TASK_ASSIGNED  TASK_CLAIMED  TASK_STARTED
 TASK_BLOCKED  TASK_SUBMITTED  TASK_REVIEW_STARTED  TASK_REJECTED
@@ -609,15 +682,21 @@ TASK_COMPLETED  TASK_CANCELLED  TASK_RELEASED
 TASK_PARTICIPANT_JOINED  TASK_PARTICIPANT_LEFT
 
 MESSAGE_CREATED  MESSAGE_REPLIED  MESSAGE_ACKNOWLEDGED  MESSAGE_RESOLVED
+MESSAGE_DECLINED  MESSAGE_CLOSED
 
 DECISION_CREATED  DECISION_UPDATED
 
 TASK_DEPENDENCY_CREATED  TASK_DEPENDENCY_RESOLVED
+
+PROJECT_MODE_CHANGED
 ```
+
+`PROJECT_MODE_CHANGED` 的 payload 是 `{from, to, reason}`，改模式的人记在 `actor` 上。
 
 两个容易误读的：
 
 - `AGENT_STATUS_CHANGED` 只在状态**真的变了**时写一条，`claim` 和 `start` 都落到 `working`，只记首次。payload 带 `{from, to}`。
+- `AGENT_OFF_DUTY` / `AGENT_ON_DUTY` 同样只在真的变化时写：重复 `team off` 不产生事件。payload 带 `{since, reason}` 与 `{was_off_since, off_secs}`。
 - `TASK_DEPENDENCY_RESOLVED` 只由 `task undepend` 触发，上游任务完成不会自动触发——依赖解除是显式动作，不做隐式推断。
 
 ## 7.2 事务一致性
@@ -633,12 +712,18 @@ TASK_DEPENDENCY_CREATED  TASK_DEPENDENCY_RESOLVED
 
 任一步失败整体回滚。**不存在"状态改了但事件没写"的中间态。**
 
-## 7.3 游标与确认是两回事
+## 7.3 游标、投递、确认是三件事
 
-- **Event Cursor**：`agent_event_cursors.last_event_id`，记录"读到哪了"。
-- **Notification Acknowledgement**：`notifications.status`，记录"确认了没有"。
+- **Event Cursor**：`agent_event_cursors.last_event_id`，记录"读到哪了"。按过滤条件分条记（见 4.9），互不干扰。
+- **Notification Delivery**：`notifications.status`，记录"这条通知有没有真的送到我眼前"。`wait` 拿到一条、命令尾巴念出一条，都算送到，置 `acknowledged`。**只有真正渲染给 Agent 看的那几条会置位**，没念出来的 backlog 保持 `pending`，否则又是一次静默丢件。
+- **Message Confirmation**：`messages.status`，`msg ack` / `msg resolve` 才动，是业务动作，和读没读过无关。
 
-读事件不改变确认状态。同一事件可以被多条命令重复读取，只有 `msg ack` 才真正推进确认。初稿 7.4 已经写对了，这里固化为约束：**任何读取命令都不得写 `notifications.status`。**
+约束：
+
+1. 投递可以写 `notifications.status`，游标与投递必须在同一事务里落，避免"尾巴说看过了、收件箱说没看过"。
+2. **任何命令都不许替 Agent 做业务确认**（`messages.status` 只能由 `msg ack` / `msg resolve` 改）。
+3. `notifications.status = 'resolved'` 目前无人写，留给将来的"事件级已处理"。
+
 
 ---
 
@@ -725,18 +810,55 @@ team task transfer TASK-001 --to backend-agent --reason "重复劳动，文件�
 
 ```bash
 team msg send --to backend-agent --type question --task TASK-001 \
-  --subject "接口返回格式" --body "请确认登录接口返回字段。"
+  --subject "接口返回格式" --body "请确认登录接口返回字段。" --expects "字段名与类型"
+team msg send --to role:reviewer --type review --task TASK-007 \
+  --subject "登录接口" --body "两处改动" --verdict approved
 team msg send --to backend-agent --type blocker --body "$(cat reason.txt)"
 team msg list [--unread] [--task TASK-001]
 team msg show MSG-001                                        # 正文全文、状态、发出与回复时间
 team msg reply MSG-001 --body "返回 access_token 和 user 对象。"
+team msg reply MSG-001 --body "还差错误码" --verdict changes_requested
+team msg decline MSG-005 --reason "这块归 backend，不在我的范围"
+team msg close MSG-005
 team msg ack MSG-001
 team msg resolve MSG-001
 ```
 
 收件人走 `--to`，不收位置参数；`--type` 缺省 `request`；`--body` 不给就从 stdin 读，长正文不必跟 shell 引号搏斗。发送者由 token 决定，没有 `--from`。
 
-`msg list` 只给一行摘要，为了看板清爽；要读正文用 `msg show`，它给全文、当前状态（`未读` / `已读` / `已解决`）和发出/回复时间。正文只在会话双方之间展开，第三方拿到 `PERMISSION_DENIED`——私信是私信。
+**寻址**：`--to` 除名字外还认两种「谁能干这活」的写法 —— `role:reviewer`、`cap:rust`。
+系统在实际在岗（未 `off`）的人里挑一个：优先最近露过面的，其次手上活少的。多个人命中时
+会挑一个并**明说还有谁**；一个都没有时**明确报错并列出在岗名单**，不会静默投递到虚空。
+名字寻址不做在岗检查（你明确点名了，就发给他，只是会附带一句「他下班了，消息留着」）。
+
+`msg list` 只给一行摘要，为了看板清爽；要读正文用 `msg show`，它给全文、当前状态（`未读` / `已读` / `已解决` / `已关闭`）和发出/回复时间。未闭环的消息在摘要行尾标 `·未闭环`。正文只在会话双方之间展开，第三方拿到 `PERMISSION_DENIED`——私信是私信。
+
+`--verdict approved|changes_requested|comment` 给 `send` / `reply` 带上机器可读的结论。摘要行尾显示 `⟨通过⟩` / `⟨要改⟩` / `⟨评论⟩`，JSON 里是 `message.verdict`（没有结论时为 `null`）。审查闭环靠它做判断，别把结论藏在正文里让下一个 Agent 猜。
+
+`reply` 的状态机（schema v7 起收紧）：只能在 `pending` / `acknowledged` 的会话上回复，`resolved` / `closed` 会被 `MESSAGE_STATE_INVALID` 挡回去——要接着说就新发一条，别在死会话上叠尸体。回复成功会把原消息顺手置成 `acknowledged`，所以不会再出现"我明明回了，它还显示未读"。
+
+`--expects "我要你回什么"` 是给发问方用的：一句话说清要什么，能省掉一轮「你到底想让我干嘛」。缺省可空，但对 `request` / `question` / `blocker` / `review` 四类，不给时会提示一句。
+
+`decline` 是 v10 新增的第三条出路：不接这个活、不同意这个方案，就明确拒绝并写理由。**拒绝后自动结案**，不再挂在任何人的欠账里。设计理由很直白：沉默是最坏的沟通状态 —— 对方分不清「没看到」「在忙」「不同意」，只好去问用户，用户就又被拉回来传话了。
+
+## 8.5.1 欠条重放
+
+每条写命令跑完，尾巴除了 `📬 新通知`，还会带两段：
+
+```
+📌 等你回（2）
+  MSG-012 小美「评审 TASK-003 的方案」· 已欠 8 分钟 · 3 条往来
+     他要：能否用方案 B，不能的话卡在哪
+⏳ 你在等（1）
+  MSG-011 老金「接口定义」· 已等 25 分钟 · 别干等，先干别的或自己拍板
+⚠ 你和 小美 互相在等对方的回复，两边都不会动 —— 直接决策，或先回一条打破僵局
+```
+
+尾巴最多念 3 条欠条 + 2 条等待，其余给个计数；`team inbox` 念全。等待项要满 **2 分钟**才出现，
+免得刚发完消息就被自己的输出念一遍。
+
+互等检测是跨线程的：我发出去还没回的人，正好也有发给我没回的消息 —— 两边都在等，就是死锁。
+这种情况工具只提醒、不代做，因为「谁拍板」是业务判断，不是通信问题。
 
 ## 8.6 收件箱
 
@@ -744,7 +866,10 @@ team msg resolve MSG-001
 team inbox
 ```
 
-返回：当前任务、参与中的任务（非我负责）、待处理消息、新通知、阻塞事项、最近重要事件。默认不含已完成任务与无关历史。
+返回：**欠条（等你回 / 你在等 / 互等告警）**、当前任务、参与中的任务（非我负责）、待处理消息、新通知、阻塞事项、最近重要事件、未填的坑。默认不含已完成任务与无关历史。
+
+欠条排在最前面，因为「事办完了没」比「消息到了没」重要。JSON 里是 `data.open_threads`，
+每项带 `role`（`owed` / `waiting`）、`peer`、`reply_to`（可直接拿去 `msg reply`）、`expects`。
 
 ## 8.7 下一步
 
@@ -806,7 +931,7 @@ team event list --since 120 --type TASK_SUBMITTED --limit 20
 team schema                           # 已建表与 user_version
 ```
 
-`event list` 是事后复盘和调试用的，`wait` 是阻塞式等新事件的，两者都不改游标、不改确认状态。`schema` 打印每张表的列与索引，迁移是否真的跑过看它最快。
+`event list` 是事后复盘和调试用的，只读历史、不动游标；`wait` 是阻塞式等新事件的，会推进它那条过滤条件下的游标并把拿到的事件标为已投递。`schema` 打印每张表的列与索引，迁移是否真的跑过看它最快。
 
 ## 8.12 导入导出
 
@@ -886,6 +1011,59 @@ team pit reopen PIT-001
 
 `add` 必须带身份（记在谁头上），正文也可从 stdin 读；超过 `pit_max_chars` 直接拒绝并报出要砍多少字。`list` / `show` 不需要身份——新来的 Agent 还没 join 就能先看坑，这正是坑板的意义。`add` 和 `resolve` 会给其他所有 Agent 发通知。
 
+## 8.18 工作模式（mode）
+
+```bash
+team mode                                          # 当前模式、判据、影响范围
+team mode show                                     # 同上
+team mode set solo --reason "这轮只有我"            # 锁定单人
+team mode set concurrent --reason "三个人一起上"     # 锁定并发
+team mode set auto                                  # 交回给现算
+```
+
+输出三行：锁定值（含来源）、生效值、判据。`auto` 时「生效值」是现算的：
+
+```text
+模式: auto（自动，现算）
+生效: concurrent（并发）
+判据: 老金 45s 前还在动；TASK-003 由老金进行中
+影响: 新任务默认 --review cross；不阻止任何命令，随时可以再加 Agent
+```
+
+- **软约束**：只改两件事——`task create` 不给 `--review` 时的默认值（solo → `self`，其余 → `cross`），以及 `inbox` / `mode` 里的一句提示。**不拦任何命令**。solo 之下用户随时能再拉一个 Agent 进来，硬校验会在那一刻把正常协作卡死。
+- 判据来自 `agents.last_seen_at`（900 秒窗）与 `tasks` 里别人名下的 `claimed` / `in_progress` 卡，外加有没有待处理的 `handoff` 消息。
+- 锁定 `solo` 但还有别人在动，`team mode` / `team inbox` 会加一句 `⚠`，写明要不要改成 concurrent——提醒而已，写命令照常放行。
+- 改模式任何有身份的 Agent 都能做，事件流里留 `PROJECT_MODE_CHANGED`（`{from, to, reason}`），谁改的一眼可见。改成原来的值不写事件——事件表只增不删，空转记录会永久留在审计流里。
+- `export` / `import` **不搬模式**：模式描述的是「这台机器怎么用」，导入后保持本机的值。
+
+## 8.19 上下班（off / on）
+
+```bash
+team off --reason "今天收工，明天上午来"     # 下班：不接活，名字和身份都留着
+team on                                     # 上班：撤掉标记
+```
+
+```
+阿毛 下班了，原因：今天收工，明天上午来
+别人不会再给你派活；手上没交的卡还在你名下，走之前该交的交、该留交接的留。
+回来时 team on。
+```
+
+`off` 是**意愿声明**，和 `offline`（900 秒没执行命令的推导值）是两回事：下班的人可能窗口还开着、`last_seen` 是 10 秒前，看板上照样显示 `off`。展示优先级 `off` > `offline` > `status`。
+
+它影响四处：
+
+- **指派**：`task assign --to 阿毛` 直接拒绝，错误码 `AGENT_OFF_DUTY`。`--force` 是明说的例外，卡挂在他名下等到他上班。
+- **模式判定**：`team mode` 的 `auto` 不再把下班的人算作「还在动」。只剩你一个人在岗就是 `solo`，新任务默认 `--review self`，不会卡在 `submitted` 等一个下班的人验收。
+- **但卡仍然算并发证据**：下班的人手上没交的卡，判据写成 `TASK-003 由 老金 进行中（已下班，卡没交）`——那些文件可能停在半路，接手的人得先看交接。
+- **消息**：照发、照记通知，只给发件人补一句「他下班了，消息会留着」。
+
+三个约束：
+
+- 只在用户明确说了之后才 `off`，Agent 不自行判断「我没活就下班」——用户以为你还在，活就没人接。
+- `off` 不清理卡片：它是关闭「派活」入口，不是退出项目。走之前该 `release` 的 `release`，该 `submit` / `block` 的写清原因。
+- 重复 `off` / `on` 不写事件，只回一句「本来就在岗 / 已经在岗外了」。
+
 ---
 
 # 9. Wait 机制
@@ -922,6 +1100,7 @@ Agent 不会专门去翻收件箱，但每条命令的输出都会看。所以�
 ```
 
 - 游标存在 `agent_tail_cursors`，与 `wait` 的 `agent_event_cursors` **分开**：尾巴推进不会把 `wait` 该等的事件吞掉。
+- 念出来的那几条同时把 `notifications.status` 置为 `acknowledged`（已投递），收件箱不会再说一遍。没念出来的 backlog 保持 `pending`，下一轮接着念。
 - 最多展示 5 条，超出的给计数；`--format json` 不挂尾巴（结构化输出保持干净）。
 - `inbox` / `wait` / `event list` / `msg list` 不挂——它们本身就是通知。
 - 尾巴失败不影响主命令（附加价值，不是主线）。
@@ -947,15 +1126,21 @@ team batch "task claim TASK-002 | task start TASK-002 | task submit TASK-002"
 ## 9.4 流程
 
 ```text
-读取游标 last_event_id
+读取游标（按 filter_key 取，如 "task:<id>"）
         |
-查询 id > last_event_id 且匹配过滤条件的事件
-        |
-   有结果? ── 是 ──> 打印事件，退出码 0
-        |
-        否
-        |
-sleep(interval，默认 1s)
+每一轮：
+  唤醒文件的 mtime 变了? ── 是 ──┐
+        |                       |
+       否                       |
+  距上次查询已过 interval? ── 是 ─┤
+        |                       |
+       否                       v
+   看唤醒文件（stat）      查询 id > 游标 且匹配过滤条件的事件
+        |                       |
+        |                  有结果? ── 是 ──> 推进游标 + 标已投递（同事务）→ 打印，退出码 0
+        |                       |
+        |                       否
+   sleep(50ms)  <───────────────┘
         |
 检查超时 / Ctrl+C ──> 超时退出码 2，Ctrl+C 退出码 130
 ```
@@ -963,11 +1148,13 @@ sleep(interval，默认 1s)
 ## 9.5 实现约束
 
 1. 每次轮询使用**新的只读连接**（`SQLITE_OPEN_READ_ONLY`），不复用长连接。WAL 下读者不阻塞写者，长时间 wait 不会拖住其他人的认领与提交。
-2. 默认间隔 1 秒，可配。
-3. 支持超时与 Ctrl+C，`ctrlc` 置位标志后优雅退出。
-4. 支持按 Agent、任务、事件类型过滤。
-5. **不自动 ack、不自动消费、不删除事件。**读到不等于确认，这是可靠性的分界线。
-6. 进程被 `kill -9` 也不产生副作用，重启后从游标继续读。
+2. 响应速度靠**唤醒文件**（`state/wake`）：任何事件落库都会 touch 它，等的人 50ms 内就能醒。
+3. `--interval`（默认 1s）只是**兜底轮询上限**，不是响应速度。旧版本二进制写事件不会 touch 唤醒文件，靠这一条照样等得到，不会饿死。
+4. 支持超时与 Ctrl+C，`ctrlc` 置位标志后优雅退出。
+5. 支持按 Agent、任务、事件类型过滤；每条过滤条件一条独立游标，互不吃掉。
+6. 拿到事件时把游标推进与「通知已投递」放在同一事务里，不会出现「游标走了但通知还挂着」。
+7. **不替 Agent 做业务确认**：`messages.status` 只由 `msg ack` / `msg resolve` 改。读到不等于确认，这是可靠性的分界线。
+8. 进程被 `kill -9` 也不产生副作用，重启后从游标继续读；唤醒文件残留最多多醒一次，不丢事件。
 
 ## 9.6 边界
 
@@ -1132,7 +1319,122 @@ Inbox、Next、Context 与预算、Decision、Dependency 环检测、关联 Agen
 
 ---
 
-# 15. 与初稿的差异
+# 15. 协同模式与上下班（Agent 执行规范）
+
+工具层不限制同一份数据被怎么用：一个 Agent 独占也好，五个同时跑也好，数据库一视同仁。但**用法不同，正确的行为不同**。这一章定义三种模式与各自的硬规则，作为 Agent 的强制约定——不是建议。
+
+这一章的规范文本由 `src/docs.rs` 生成到 `.agent-team/README.md`，Agent 每次开工读到的是它。**改规则只改 `docs.rs`**，手改生成物下次 `render` 就被覆盖。
+
+## 15.1 三种模式
+
+| 模式 | 场景 | 核心假设 | 判错的代价 |
+|---|---|---|---|
+| **并发** `concurrent` | 多个 Agent 同时在同一项目上跑 | 任何共享资源都可能被别人同时碰 | 抢卡、覆盖别人的改动、重复实现 |
+| **接力** `sequential` | A 跑完，用户再叫 B 接手 | 状态在库里交接，不在聊天记录里 | 重复上游的判断、接手到一半的卡 |
+| **单人** `solo` | 只有一个 Agent，用户直接对话 | 没有并发，但状态仍要留痕 | 很小，主要是把库当日志 |
+
+三者是**包含关系**：并发 ⊃ 接力 ⊃ 单人。按最严的走，代价是多几次 `claim`、多发两条消息；按最松的走，代价是别人的活被覆盖。所以默认取最严：
+
+> **不确定有没有别人在跑，就当他有。**
+
+## 15.2 工具给判据，Agent 拿主意
+
+模式存在 `projects.mode`（schema v8），默认 `auto`：**存的是假设，不是门禁**。
+
+- `auto`：每次现算。判据是 `agents.last_seen_at` 900 秒窗内有没有别人、`tasks` 里别人名下有没有 `claimed` / `in_progress` 的卡、有没有待处理的 `handoff` 消息。
+- 锁定值（`concurrent` / `sequential` / `solo`）：用户明确交代过，就不现算了；观测和锁定冲突时只在 `team mode` / `team inbox` 加一句 `⚠`，**不拒绝任何命令**。
+
+Agent 仍然要自己判断，但判断有了共同的锚：
+
+1. **先跑 `team mode`**，把生效模式和判据抄进首条回复（`按并发模式执行，库里还有老金在跑`）。抄判据比表态有用——判错时用户一眼能看出是哪条判据错了。
+2. **再叠加用户措辞**：「一起 / 同时 / 并行 / 两个窗口」→ 并发；「等 X 做完 / 接手 X 的」→ 接力；只对一个人派活且库里无他人痕迹 → 单人。用户的话和库里观测冲突时，以用户为准，并 `team mode set` 记下来。
+3. **不确定就按并发走**（三套规则是包含关系，见 15.1）。
+
+`offline` 是推导值而不是死亡判定：一个 Agent 显示 offline 只表示它 900 秒没执行过命令，不代表它不会回来。**未完成的卡按「可能回来」处理，不因 offline 获得接管权。**
+
+## 15.3 硬规则
+
+规则编号稳定，可被任务描述、消息正文引用。这些规则工具**不代劳**：模式只改默认值，剩下的靠 Agent 守。
+
+### 并发 `concurrent`
+
+| # | 规则 |
+|---|---|
+| A1 | 每条命令显式带身份（`--agent` / `TEAM_AGENT_ID`），不依赖任何默认身份 |
+| A2 | 动手前先 `claim`；`TASK_ALREADY_CLAIMED` 就换卡，不对同一张反复重试 |
+| A3 | 一个文件同一时间只有一个负责人；改共享文件前确认无人在同一区域，有则先 `msg` 划边界并等待回复 |
+| A4 | 完成即 `submit`，并用 `msg --type handoff` 交接给下游，不借用户转达 |
+| A5 | 阻塞即 `task block --reason`；等外部输入用 `team wait`，不用 `sleep` 轮询 |
+| A6 | 结论落库（`decision propose` / `pit add`）；只在聊天里说过的结论等于没发生 |
+| A7 | 不并发执行 `team render`，不手改 `TASKS.md`；提交前统一 render 一次 |
+| A8 | 慢命令（`update apply` / `import` / `batch`）重试必须复用同一个 `--request-id` |
+
+### 接力 `sequential`
+
+| # | 规则 |
+|---|---|
+| B1 | 接手第一步是读状态（`inbox` → `next` → `task show` → `decision list` → `pit list`），不是写代码；读完再问人 |
+| B2 | 交接消息四件事齐全：做到哪、下一步、未决问题、坑。缺一项视为未交接 |
+| B3 | 上游未 `submit` 的 `in_progress` 卡不接管：要么等，要么 `task transfer --reason` 写明原因 |
+| B4 | 不静默推翻上游结论；要改则新提 `decision` 并写明取代哪条 |
+| B5 | 会话结束前收尾：未开工 `release`，已开工 `block --reason`，不留 `in_progress` 僵尸卡 |
+
+### 单人 `solo`
+
+| # | 规则 |
+|---|---|
+| C1 | `claim → start → submit` 一步不少，状态机不为单人开后门 |
+| C2 | 建卡默认 `--review self` 或 `auto`，避免卡在等一个不存在的审核者 |
+| C3 | 不给自己发消息、不 `wait` 自己；但 `decision` 与 `pit` 照记 |
+| C4 | 收尾留可交接摘要（任务描述或 `agents/<名字>/NOTES.md`），便于日后加人 |
+
+### 上下班 `off` / `on`（横跨三种模式）
+
+| # | 规则 |
+|---|---|
+| D1 | 只在用户明确说了「先下班 / 别干了 / 这段时间不用你」时才 `team off`；Agent 不自行判断「我没活就下班」 |
+| D2 | 下班前收尾：未开工 `release`，已开工 `submit` 或 `block --reason`，交接用 `msg --type handoff` 留下；`off` 只管「派活入口」，不清理卡片 |
+| D3 | 不派活给 `off` 的人；确实要派（「他明天来干」）用 `--force` 并在消息里说明 |
+| D4 | `off` 不是离职：身份、历史、卡、消息都在，`team on` 一句话回来，输出会告诉你名下还有几张没交的卡 |
+| D5 | 自己 `off` 了还干活，`claim` / `start` / `inbox` 都会提醒；状态与事实不一致时改状态，别瞒着 |
+
+## 15.4 模式切换
+
+- **单人 → 并发**：立刻补 A1、A3；已持有的卡继续持有，但发 `msg` 声明自己占用的文件范围。
+- **并发 → 单人**：别人 900 秒无动作不构成接管理由；先 `msg`，无应答则 `task block --reason "等待 X 无响应"`，或把选择交给用户。
+- **接力 → 并发**：一张卡上出现两人时先用 `msg` 定死边界，各自 `claim` 自己的卡，同一张卡不得两人同时 `start`。
+- **模式是行为约束，不是数据状态**：切换不重置游标、不重置任务状态，也不产生事件。
+
+## 15.5 边界：为什么不硬校验
+
+明确的取舍：**模式永远不阻止命令**。
+
+- solo 之下用户随时可以再拉一个 Agent 进来。如果 `solo` 会拒绝写命令、或拒绝 `join`，那一刻正常协作就被工具卡死了，而用户只是因为"忘了先改模式"。
+- 模式不是权限，也不是状态机的一部分。它描述的是「这台机器现在大概怎么用」，本质是一个会过期的假设，所以默认 `auto` 现算、可随时改回 `auto`。
+- 能硬校验的只有事实：`claim` 抢输、状态机非法、里程碑锁定。这些都与模式无关，仍然照旧拒绝。
+
+所以这个功能提供的价值是**省心**，不是**上锁**：solo 时新任务自动 `self` 验收、不用给自己发消息；模式与观测不符时给一句提示。剩下的纪律仍在 15.3，也仍在每个 Agent 自己身上。
+
+## 15.6 上下班：唯一一处「会拒绝」的意愿
+
+`off` 和 `mode` 看着像一类东西（都是人给的、都能改行为），但性质不同，所以待遇也不同：
+
+| | `mode` | `off` |
+|:--|:--|:--|
+| 表达的是 | 对环境的**假设** | 某个人的**意愿** |
+| 会过期吗 | 会（用户随时再开一个窗口） | 不会（只有 `team on` 能改） |
+| 判错的代价 | 多几次 `claim` 或多覆盖一次 | 把活派给一个明确说了不做的人 |
+| 所以 | 软约束，绝不拦命令 | `assign` 直接拒绝，`--force` 是明说的例外 |
+
+关键区别在于**方向**：mode 的硬校验会挡住「增加参与者」（用户随时加人，是正常操作）；`off` 的拒绝挡的是「把活塞给一个声明不接活的人」，这正是声明本身的含义。前者会把协作卡死，后者只是在执行用户说过的话。
+
+`off` 也不硬到底——`--force` 保留「派给他，明天他上班再干」这种合理场景，消息也照发不误（异步的，他回来能看到）。真正被拦住的只有「假装他还在这里，然后等他响应」。
+
+与模式判定的咬合点在 `auto`：下班的人不计入「还在动」，但名下没交的卡仍算并发证据。这条是本功能最容易做错的地方——如果连卡一起排除，接手的人会以为项目清空了，直接改别人半截的文件。
+
+---
+
+# 16. 与初稿的差异
 
 在保持 V1 范围与技术选型不变的前提下，修了五处会直接影响实现的地方：
 

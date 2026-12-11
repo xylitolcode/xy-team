@@ -37,39 +37,52 @@ fn write_cursor(conn: &Connection, agent_id: &str, event_id: i64) -> Result<()> 
 
 /// 取出还没见过、并且确实是发给我的事件，然后推进游标。
 /// `limit` 只控制返回多少条，游标一律推进到已读的最大序号，免得老事件反复出现。
-pub fn take(conn: &Connection, agent_id: &str, limit: i64) -> Result<Vec<String>> {
+pub fn take(conn: &mut Connection, agent_id: &str, limit: i64) -> Result<Vec<String>> {
     let cursor = read_cursor(conn, agent_id)?;
-    let sql = format!(
-        "SELECT {EVENT_COLS} FROM events e
-         WHERE e.id > ?1
-           AND EXISTS (SELECT 1 FROM notifications n WHERE n.event_id = e.id AND n.recipient = ?2)
-         ORDER BY e.id ASC LIMIT ?3"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![cursor, agent_id, limit], |row| {
-        let raw: String = row.get(6)?;
-        Ok(Event {
-            id: row.get(0)?,
-            event_type: row.get(1)?,
-            actor: row.get(2)?,
-            actor_name: row.get(3)?,
-            entity_type: row.get(4)?,
-            entity_id: row.get(5)?,
-            payload: serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null),
-            created_at: row.get(7)?,
-        })
-    })?;
+    let (lines, shown, newest) = {
+        let sql = format!(
+            "SELECT {EVENT_COLS} FROM events e
+             WHERE e.id > ?1
+               AND EXISTS (SELECT 1 FROM notifications n WHERE n.event_id = e.id AND n.recipient = ?2)
+             ORDER BY e.id ASC LIMIT ?3"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![cursor, agent_id, limit], |row| {
+            let raw: String = row.get(6)?;
+            Ok(Event {
+                id: row.get(0)?,
+                event_type: row.get(1)?,
+                actor: row.get(2)?,
+                actor_name: row.get(3)?,
+                entity_type: row.get(4)?,
+                entity_id: row.get(5)?,
+                payload: serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null),
+                created_at: row.get(7)?,
+            })
+        })?;
 
-    let mut lines = Vec::new();
-    let mut newest = cursor;
-    for row in rows {
-        let event = row?;
-        newest = newest.max(event.id);
-        lines.push(describe(conn, &event));
-    }
+        let mut lines = Vec::new();
+        let mut shown = Vec::new();
+        let mut newest = cursor;
+        for row in rows {
+            let event = row?;
+            newest = newest.max(event.id);
+            shown.push(event.id);
+            lines.push(describe(conn, &event));
+        }
+        (lines, shown, newest)
+    };
 
     if newest > cursor {
-        write_cursor(conn, agent_id, newest)?;
+        // 推进尾巴游标 + 把「真正念出来的这几条」标成已投递，同一事务：
+        // 只推进游标不标已读，收件箱会一直挂着它们；反过来把 newest 之前的
+        // 全部标掉，则会把没念出来的 backlog 也算成看过，那又是一次静默丢件。
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        write_cursor(&tx, agent_id, newest)?;
+        for event_id in &shown {
+            crate::events::acknowledge_one(&tx, agent_id, *event_id)?;
+        }
+        tx.commit()?;
     }
     Ok(lines)
 }

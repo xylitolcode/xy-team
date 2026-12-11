@@ -248,6 +248,18 @@ fn tasks_md_and_agent_readme_are_generated() {
     // render --check 认得上一次生成的结果
     let check = s.json("human", &["render", "--check"]);
     assert!(check["data"]["up_to_date"].as_bool().unwrap());
+
+    // `offline` 是 last_seen 超阈值后推导出来的，属于时间噪声：同一份数据早上是
+    // `idle`、下午是 `offline`，不该让 --check 喊过期。
+    let flipped = s.tasks_md().replace("| idle |", "| offline |");
+    assert_ne!(flipped, s.tasks_md(), "看板里应能找到状态列:
+{}", s.tasks_md());
+    std::fs::write(s.root.join("TASKS.md"), flipped).unwrap();
+    let check = s.json("human", &["render", "--check"]);
+    assert!(
+        check["data"]["up_to_date"].as_bool().unwrap(),
+        "offline 是推导值，不该算内容差异"
+    );
 }
 
 #[test]

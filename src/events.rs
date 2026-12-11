@@ -26,6 +26,15 @@ pub fn append(
             now_ts()
         ],
     )?;
+    // 写事件 = 有新活儿，顺手把正在 wait 的人叫起来。
+    // 放在事务里摸文件，回滚只会多叫醒一次（无害），不会漏叫。
+    // 内存库（路径形如 ":memory:"）没有目录可放唤醒文件，直接跳过。
+    if let Some(raw) = conn.path() {
+        let path = std::path::Path::new(raw);
+        if !path.to_string_lossy().starts_with(':') {
+            crate::db::touch_wake(path);
+        }
+    }
     Ok(conn.last_insert_rowid())
 }
 
@@ -43,5 +52,17 @@ pub fn notify(conn: &Connection, event_id: i64, recipients: &[String]) -> Result
             params![uuid::Uuid::new_v4().to_string(), event_id, recipient, now],
         )?;
     }
+    Ok(())
+}
+
+/// 某条事件已经投递给该 Agent 了（`wait` 拿到一条、尾巴带出来一条都算）。
+/// 只动 `pending` 行，重复调用无副作用；`inbox` 的「未处理」就靠这个字段，
+/// 否则通知会一直挂在 pending，尾巴说看过了、收件箱说还没看。
+pub fn acknowledge_one(conn: &Connection, recipient: &str, event_id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE notifications SET status = 'acknowledged', acknowledged_at = ?1
+         WHERE recipient = ?2 AND event_id = ?3 AND status = 'pending'",
+        params![now_ts(), recipient, event_id],
+    )?;
     Ok(())
 }

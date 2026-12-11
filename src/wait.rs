@@ -40,22 +40,30 @@ fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
     })
 }
 
-pub fn read_cursor(conn: &Connection, agent_id: &str) -> Result<i64> {
+/// 读某条游标。`filter_key` 为空串表示「不过滤」，旧库的行正好落在这个键上。
+pub fn read_cursor(conn: &Connection, agent_id: &str, filter_key: &str) -> Result<i64> {
     let value: Option<i64> = conn
         .query_row(
-            "SELECT last_event_id FROM agent_event_cursors WHERE agent_id = ?1",
-            params![agent_id],
+            "SELECT last_event_id FROM agent_event_cursors WHERE agent_id = ?1 AND filter_key = ?2",
+            params![agent_id, filter_key],
             |r| r.get(0),
         )
         .ok();
     Ok(value.unwrap_or(0))
 }
 
-pub fn write_cursor(conn: &Connection, agent_id: &str, event_id: i64) -> Result<()> {
+pub fn write_cursor(
+    conn: &Connection,
+    agent_id: &str,
+    filter_key: &str,
+    event_id: i64,
+) -> Result<()> {
     conn.execute(
-        "INSERT INTO agent_event_cursors (agent_id, last_event_id, updated_at) VALUES (?1, ?2, ?3)
-         ON CONFLICT(agent_id) DO UPDATE SET last_event_id = ?2, updated_at = ?3",
-        params![agent_id, event_id, crate::util::now_ts()],
+        "INSERT INTO agent_event_cursors (agent_id, filter_key, last_event_id, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(agent_id, filter_key) DO UPDATE SET last_event_id = excluded.last_event_id,
+                                                          updated_at = excluded.updated_at",
+        params![agent_id, filter_key, event_id, crate::util::now_ts()],
     )?;
     Ok(())
 }
@@ -112,6 +120,29 @@ impl Filter {
     pub fn is_empty(&self) -> bool {
         self.from.is_none() && self.task_id.is_none() && self.event_type.is_none()
     }
+
+    /// 游标键。同一个 Agent 在不同过滤条件下各走各的游标。
+    ///
+    /// 不这么分的话，`wait --task X` 命中一条就把唯一的游标跳到那条，
+    /// 中间不匹配该过滤的事件全被跳过，再也读不到——这就是「等一条消息，
+    /// 别的活就聋了」的根。段序固定，同样的过滤条件永远算出同一个键。
+    ///
+    /// 注：DEC-002 定的「一个 Agent 一个事件游标，不按过滤条件分叉」已被
+    /// schema v6 取代（见 migrations/0006）。决策表里的老记录没回填，以这里和
+    /// README §4.9 为准。
+    pub fn key(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(from) = &self.from {
+            parts.push(format!("from:{from}"));
+        }
+        if let Some(task) = &self.task_id {
+            parts.push(format!("task:{task}"));
+        }
+        if let Some(event_type) = &self.event_type {
+            parts.push(format!("ev:{event_type}"));
+        }
+        parts.join("|")
+    }
 }
 
 /// 在只读快照上找下一条匹配事件
@@ -167,9 +198,21 @@ pub fn find_next(
 pub struct WaitOutcome {
     pub event: Event,
     pub cursor: i64,
+    /// 这次等待用的游标键，回给调用方看，便于排查「为什么又收到同一条」
+    pub filter_key: String,
 }
 
-/// 阻塞等待：每轮开一个新的只读连接，不做长事务
+/// 唤醒文件的修改时间；文件不在或读不到就是 None（退化成纯轮询）
+fn wake_stamp(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|meta| meta.modified()).ok()
+}
+
+/// 阻塞等待：每轮开一个新的只读连接，不做长事务。
+///
+/// 两条路并行：
+/// - `interval` 到点就查一次库，这是**安全网**：即使对手是不知道唤醒文件的旧版本二进制，
+///   也照样等得到，不会因为没人摸文件就饿死。
+/// - 唤醒文件一变就立刻再查，把响应延迟从「最长一个 interval」压到几十毫秒。
 pub fn wait(
     db_path: &Path,
     agent_id: &str,
@@ -180,22 +223,41 @@ pub fn wait(
 ) -> Result<WaitOutcome> {
     install_ctrlc_handler();
 
+    let key = filter.key();
     let start = Instant::now();
     let current = cursor;
+    let wake = crate::db::wake_path(db_path);
+    let mut seen_wake = wake_stamp(&wake);
+    // 第一轮先查，别让「刚发生的事」白等一个 interval
+    let mut last_query = start - interval;
     loop {
         if INTERRUPTED.load(Ordering::SeqCst) {
             return Err(AppError::new(ErrorCode::Interrupted, "已中断等待"));
         }
 
-        let conn = crate::db::open_readonly(db_path)?;
-        if let Some(event) = find_next(&conn, agent_id, current, filter)? {
-            let id = event.id;
+        let stamp = wake_stamp(&wake);
+        let woken = stamp != seen_wake;
+        if woken || last_query.elapsed() >= interval {
+            seen_wake = stamp;
+            last_query = Instant::now();
+
+            let conn = crate::db::open_readonly(db_path)?;
+            if let Some(event) = find_next(&conn, agent_id, current, filter)? {
+                let id = event.id;
+                drop(conn);
+                // 游标推进与「通知已投递」必须同时落地：只推进游标不标已读，
+                // 收件箱会一直挂着这条；只标已读不推进游标，下轮又把它等出来。
+                let mut write_conn = crate::db::open(db_path)?;
+                {
+                    let tx = write_conn.transaction()?;
+                    write_cursor(&tx, agent_id, &key, id)?;
+                    crate::events::acknowledge_one(&tx, agent_id, id)?;
+                    tx.commit()?;
+                }
+                return Ok(WaitOutcome { event, cursor: id, filter_key: key });
+            }
             drop(conn);
-            let write_conn = crate::db::open(db_path)?;
-            write_cursor(&write_conn, agent_id, id)?;
-            return Ok(WaitOutcome { event, cursor: id });
         }
-        drop(conn);
 
         if start.elapsed() >= timeout {
             return Err(AppError::new(
@@ -203,10 +265,15 @@ pub fn wait(
                 format!("等待超时（{} 秒内没有匹配事件）", timeout.as_secs()),
             ));
         }
+        // 醒着的时候每 50ms 看一眼唤醒文件的 mtime，只是 stat，不碰库
         let remaining = timeout.saturating_sub(start.elapsed());
-        std::thread::sleep(interval.min(remaining.max(Duration::from_millis(10))));
+        let tick = WAKE_TICK.min(remaining.max(Duration::from_millis(10)));
+        std::thread::sleep(tick);
     }
 }
+
+/// 摸唤醒文件的节奏。比它快没意义，比它慢就白等
+const WAKE_TICK: Duration = Duration::from_millis(50);
 
 fn install_ctrlc_handler() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -242,6 +309,8 @@ fn verb_of(event_type: &str) -> &'static str {
         "MESSAGE_REPLIED" => "回复",
         "MESSAGE_ACKNOWLEDGED" => "确认",
         "MESSAGE_RESOLVED" => "解决",
+        "MESSAGE_DECLINED" => "拒绝",
+        "MESSAGE_CLOSED" => "结案",
         "MILESTONE_CREATED" => "开里程碑",
         "MILESTONE_LOCKED" => "锁定里程碑",
         "MILESTONE_UNLOCKED" => "解锁里程碑",

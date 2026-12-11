@@ -187,6 +187,14 @@ pub fn import(
         ));
     }
 
+    let local_mode: String = conn
+        .query_row(
+            "SELECT mode FROM projects ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| "auto".to_string());
+
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     // events 有 before update/delete 触发器，导入前先摘下来，导完原样装回去
@@ -249,6 +257,13 @@ pub fn import(
         )?;
     }
     report.project_kept = true;
+
+    // 模式描述的是「这台机器怎么用」，不是数据：导入别人导出的快照之后，
+    // 本机的模式保持原样，别被对方的 solo / concurrent 接管。
+    tx.execute(
+        "UPDATE projects SET mode = ?1 WHERE rowid = (SELECT MAX(rowid) FROM projects)",
+        rusqlite::params![local_mode],
+    )?;
 
     for (_, sql) in &triggers {
         tx.execute_batch(sql)?;

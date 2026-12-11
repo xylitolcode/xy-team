@@ -1,6 +1,6 @@
 [package]
 name = "team"
-version = "0.2.2"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.80"
 description = "面向多个 AI Agent 的本地项目级协作 CLI"

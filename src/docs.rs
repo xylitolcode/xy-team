@@ -18,7 +18,7 @@ use crate::util::{ago, fmt_utc, now_ts};
 use std::path::{Path, PathBuf};
 
 /// 文档格式版本。改了排版就加一，旧文件会被自动重写。
-pub const DOCS_VERSION: u32 = 3;
+pub const DOCS_VERSION: u32 = 9;
 
 pub const TASKS_FILE: &str = "TASKS.md";
 pub const README_FILE: &str = "README.md";
@@ -333,11 +333,8 @@ fn tasks_markdown(project: &str, project_id: &str, schema: u32, board: &Board) -
         out.push_str("| 名字 | 平台 | 角色 | 状态 | 最近活跃 |\n");
         out.push_str("|:--|:--|:--|:--|--:|\n");
         for agent in &board.agents {
-            let derived = if now - agent.last_seen_at > 900 {
-                "offline"
-            } else {
-                agent.status.as_str()
-            };
+            // 状态列和 `team agents` 同源：意愿（off）> 观测（offline）> 自报
+            let derived = agent.status_label(now);
             out.push_str(&format!(
                 "| {} | {} | {} | {} | {} |\n",
                 cell(&agent.name),
@@ -512,6 +509,174 @@ fn readme_markdown(project: &str, schema: u32) -> String {
 `state/`、`runtime/`、`locks/` 已进 `.gitignore`。**不要**把 `team.db` 拷来拷去，
 跨机同步用 `team export` / `team import`。
 
+## 开工第一件事：判断现在是哪种协作模式
+
+同一份项目数据可能被三种方式使用。规则不一样，**判错的代价也不对称**：
+
+| 模式 | 场景 | 你必须假设 |
+|:--|:--|:--|
+| **并发** | 多个 Agent 同时在这个项目上跑 | 任何共享资源都可能被别人同时碰 |
+| **接力** | 上一个 Agent 跑完了，用户让你接手 | 状态在库里，不在聊天记录里 |
+| **单人** | 只有你一个，用户直接对你派活 | 没有别人，但状态照样要留痕 |
+
+判错的方向决定代价：**并发环境按单人跑，会覆盖别人的活**；单人环境按并发跑，
+只是多几次 `claim`、多发两条消息。所以：
+
+> **不确定有没有别人在跑，就当他有。**
+
+### 怎么判：先问工具，再自己看
+
+第一件事永远是这一条：
+
+```bash
+team mode      # 打印锁定值、生效值、判据
+```
+
+输出长这样：
+
+```
+模式: auto（自动，现算）
+生效: concurrent（并发）
+判据: 老金 45s 前还在动；TASK-003 由老金进行中
+影响: 新任务默认 --review cross；不阻止任何命令，随时可以再加 Agent
+```
+
+`auto` 时判据来自三处：`team agents` 里除你之外 `last_seen` 在 900 秒内**且没有下班**
+的人、`tasks` 里别人名下的 `claimed` / `in_progress` 卡、有没有待处理的 `handoff` 消息。
+用户明确交代过就锁定，不再现算：
+
+```bash
+team mode set solo --reason "这轮只有我"
+team mode set concurrent --reason "三个人一起上"
+team mode set auto                      # 交回给现算
+```
+
+改成原来的值不会写事件（事件表只增不删，空转记录是永久噪音）。
+任何有身份的 Agent 都能改，改动进事件流 `PROJECT_MODE_CHANGED`，谁改的、为什么，一眼可见。
+
+**模式是软约束，不拦任何命令。** 它只改两件事：`task create` 不给 `--review` 时的默认值
+（单人 → `self`，其余 → `cross`），以及 `team inbox` / `team mode` 里的一句提示。
+用户随时能在 solo 的项目里再拉一个 Agent 进来——所以「模式对不对」最终还是你判断。
+
+用户的话和库里观测冲突时，**以用户为准**，然后 `team mode set` 把它记下来：
+
+| 用户的话 | 判定 |
+|:--|:--|
+| "一起 / 同时 / 并行 / 两个窗口 / 你也叫上 X / 让 X 一起看看" | concurrent |
+| "等 X 做完你再来 / 接手 X 的 / 接着 X 干" | sequential |
+| 只跟你一个人说话、直接派活、没有别人出现过 | solo |
+
+判断靠 `team agents` 的 `last_seen`，不要靠 `team event list --since 0`：它按序号
+**从旧到新**返回，`--limit 20` 给的是最早那 20 条，不是最近那 20 条。
+
+**在首条回复里用一句话声明生效模式和判据**，例如「按并发模式执行，库存里还有老金在跑」。
+声明不是形式主义：判错了用户一眼能看出来并纠正你；不声明，错就一直错到出事。
+
+`offline` 是推导值，不是死亡判定。显示 offline 只说明它 900 秒没执行命令，
+不代表它不会回来。它没做完的卡，按「可能回来」处理。
+
+### 并发模式（多人同时跑）
+
+| # | 规则 |
+|:--|:--|
+| **A1** | 每条命令带身份：`--agent <名字>` 或 `TEAM_AGENT_ID`。**不用默认身份**——同机多开时，它会把别人的写命令记到你头上。 |
+| **A2** | 动手前先 `claim`。抢输了报 `TASK_ALREADY_CLAIMED`，换一张，别对同一张反复重试。 |
+| **A3** | 一个文件同一时间只有一个负责人。改共享文件前 `team task show` 看有没有人声明在同一区域；有就 `msg send --type question` 把边界问清，**等回复再动**。 |
+| **A4** | 做完立刻 `submit`，并用 `msg send --type handoff` 把交接信息给下游。别让用户当传话筒。 |
+| **A5** | 卡住立刻 `task block --reason`，不要静默停着。等外部输入用 `team wait --timeout`，不要 `sleep` 轮询烧 token。 |
+| **A6** | 结论进库：`decision propose` / `pit add`。只在聊天窗口说过的结论，对别人等于没发生。 |
+| **A7** | 不要并发 `team render`，不要手改 `TASKS.md`。看板由写命令重写，提交前统一 `team render` 一次。 |
+| **A8** | 慢命令（`update apply` / `import` / `batch`）重试必须带**同一个** `--request-id`，否则会跑第二遍。 |
+
+一分钟版本：
+
+```bash
+team inbox                                # 先看有没有人找我
+team task available                       # 找能领的
+team task claim TASK-003                  # 原子抢，抢到才算我的
+team task start TASK-003
+# ……干活，中间可以 team wait 等对方接口……
+team task submit TASK-003
+team msg send --to 老金 --type handoff --task TASK-003 --body "改了 auth.rs 三处；下一步接 refresh token"
+```
+
+### 接力模式（A 完了 B 接）
+
+**接手第一件事不是写代码，是读状态。**顺序固定：
+
+```bash
+team inbox                    # 有没有留给我的消息，尤其 --type handoff
+team next                     # 建议的下一步
+team task show TASK-003       # 描述、验收、依赖、参与者、近期事件
+team decision list            # 已经定过的事，别推翻第二遍
+team pit list --status open   # 别人踩过的坑
+```
+
+| # | 规则 |
+|:--|:--|
+| **B1** | 禁止问用户「我该干什么」。`inbox` / `next` / `task show` 查完了再问。 |
+| **B2** | 交接消息四件事齐全才算交接：**做到哪、下一步、未决问题、坑**。缺一项就是留了个雷。 |
+| **B3** | 上游的卡还没 `submit`，不要接管它的 `in_progress`。要么等，要么 `task transfer --reason` 写明原因。 |
+| **B4** | 不静默推翻上游结论。要改就新提一条 `decision`，写明取代哪条。 |
+| **B5** | 会话结束前必须收尾：没开工的 `release`，开工了的 `block --reason`。不留 `in_progress` 僵尸卡——下一个人会以为你还在干。 |
+
+### 单人模式（只有你）
+
+| # | 规则 |
+|:--|:--|
+| **C1** | `claim → start → submit` 一步不少。状态机不为单人开后门，跳过会报 `TASK_STATE_INVALID`。 |
+| **C2** | 建卡时给 `--review self` 或 `auto`。solo 生效时 `task create` 已经默认 `self`，但显式写出来更稳——模式变了不会回头改已有的卡。别给自己建需要别人验收的卡，然后卡在 `submitted` 上等一个不存在的人。 |
+| **C3** | 不用给自己发消息、不用 `wait` 自己。但 `decision` 和 `pit` **照记**——那是写给三个月后的自己看的。 |
+| **C4** | 收尾留一段能交接的摘要（任务描述里补一段，或写进 `agents/<名字>/NOTES.md`）。哪天加了人，这几行省一小时。 |
+
+### 模式会变，规则跟着变
+
+- **单人 → 并发**（用户开了第二个窗口，或 `team agents` 出现别人）：立刻补上 A1、A3。
+  已持有的卡继续持有，但发一条 `msg` 声明自己在改哪些文件。
+- **并发 → 单人**（别人 900 秒没动作）：**不因此获得接管权**。先 `msg` 问，
+  无人应答就 `task block --reason "等待 X 无响应"`，或者直接把选择交给用户。
+- **接力 → 并发**（一张卡上出现两个人）：先用 `msg` 把边界定死，再各自 `claim` 自己的卡；
+  同一张卡不要让两个人同时 `start`。
+- 模式是**行为约束**，不是数据状态：切换不重置游标、不重置任务状态。
+
+> 模式不拦你，规则得你自己守。`team mode` 只回答「现在大概是什么情形」，
+> 剩下的 A/B/C 靠执行。判据变了（有人加入、有人退出）就重跑一次，别拿开工时的判断
+> 干到收工。
+
+### 上下班：声明「现在不接活」
+
+`off` 和 `offline` 是两件事：
+
+| | 含义 | 谁决定 | 会不会自己变 |
+|:--|:--|:--|:--|
+| `offline` | 900 秒没执行过命令 | 工具按 `last_seen` 推导 | 会，跑一条命令就没了 |
+| `off` | 这个人说了「现在不接活」 | 他自己声明 | 不会，只有 `team on` 能改 |
+
+所以**下班的人可能窗口还开着、`last_seen` 是 10 秒前**，看板上照样是 `off`。
+这是意愿，不是观测。
+
+```bash
+team off --reason "今天收工，明天上午来"    # 下班：名字和身份都留着，只是不接活
+team on                                    # 上班：撤掉标记，继续接活
+```
+
+下班之后：
+
+- 别人 `task assign` 到你身上会被拒绝，错误码 `AGENT_OFF_DUTY`；真要派得加 `--force`，
+  卡会挂在你名下等到你上班。
+- 消息照发、通知照记，只是发件人会看到一句「他下班了，消息会留着」——别指望你立刻回。
+- `team mode` 现算时**不再把你算作「还在动」**。只有你一个人在岗，就是 solo。
+- 但你名下没交的卡仍然算并发证据，判据里会写成「TASK-003 由 老金 进行中（已下班，卡没交）」。
+  那些文件可能停在半路，接手的人得先看交接。
+
+| # | 规则 |
+|:--|:--|
+| **D1** | **只在用户明确说了「先下班 / 别干了 / 这段时间不用你」时才 `off`**。不要自己判断「我没活就下班」——用户以为你还在，结果没人接活。 |
+| **D2** | 下班前先收尾：没开工的 `release`，开工的 `submit` 或 `block --reason`，交接信息用 `msg send --type handoff` 留下。`off` 不清理卡片，它只是关掉「派活」这个入口。 |
+| **D3** | 不派活给 `off` 的人。确实要派（「他明天来干」）就 `--force`，并在消息里说明是留给他的。 |
+| **D4** | `off` 不是离职：身份、历史、卡、消息全在，`team on` 一句话回来。回来时输出会告诉你名下还有几张没交的卡。 |
+| **D5** | 自己 `off` 了还干活，`claim` / `start` / `inbox` 都会提醒你——状态和事实不一致时，改状态，别瞒着。 |
+
 ## 身份：两个字段
 
 每个 Agent 有两层标识，别混：
@@ -658,6 +823,8 @@ TASK-002  ⏳ 待认领  normal  backend  待认领  联调
 
 - 看过就不再重复：尾巴有自己的游标（`agent_tail_cursors`），和 `team wait` 的游标分开，
   互不吃掉对方的事件。
+- 带出来就算已投递：通知的 `status` 会同时置为 `acknowledged`，`inbox` 里的「未处理」
+  不会再说一遍。`wait` 拿到的那条也这么算。
 - 只挂文本输出；`--format json` 不会被塞进非结构化尾巴。
 - `inbox` / `wait` / `event list` / `msg list` 不挂（它们本身就是通知）。
 
@@ -677,6 +844,26 @@ team wait --task TASK-001 --follow         # 跟着这个任务跑，来一条�
 ```
 
 `--follow` 只支持文本输出；要 JSON 就一次等一条。
+
+有事件落库时 `wait` 会在几十毫秒内醒来，不用等满一个 `--interval`：`--interval` 只是
+「万一没收到唤醒」的兜底上限，不决定响应速度。
+
+### 游标是按过滤条件分记的
+
+「不过滤」一条游标，`--from` / `--task` / `--event` 各自一条，互不干扰：
+
+```bash
+team wait --timeout 300s                       # 游标键 ""（不过滤）
+team wait --task TASK-001 --timeout 300s       # 游标键 task:<id>
+team wait --from 老金 --task TASK-001 --timeout 300s   # 游标键 from:<id>|task:<id>
+```
+
+这条不是洁癖：共用一个游标时，`--task TASK-001` 命中一条就把游标推到那条，
+中间那些不匹配它的消息、别的任务的事全被跳过，事后再也读不到。等价于「盯一个任务，
+就聋了」。分记之后，你在哪个过滤条件上等到哪，就是哪。
+
+输出会带上 `filter_key`，`--format json` 里也有。想彻底手动控制进度，就把
+`wait` 返回的 `cursor` 存下来，下次用 `--from-cursor` 续上。
 
 ## 一次跑一串：batch
 
@@ -706,13 +893,51 @@ team batch "task create 补空态页 --role frontend | task claim TASK-002 | tas
 - 带 `--request-id` 时每段自动派生子键（`R1#1`、`R1#2`），重放整串不会重复执行。
 - 命令尾巴只在整串跑完后挂一次，不会每条都念一遍通知。
 
-## 消息与事件
+## 沟通：欠条、闭环、寻址
 
-- `team msg send --to <名字> --type request|question|blocker|handoff|review --task TASK-00X --body "..."`：点对点消息，带任务上下文。
+消息不只是「送到了」，还要「办完了」。这两个是不同的事，工具分开记：
+
+- **已读**（`status = acknowledged`）：我念过这条。**念过不等于办完。**
+- **闭环**（`closed_at` 有值）：这条事聊完了。只有 `reply` / `decline` / `resolve` / `close` 才算。
+
+没闭环的消息会变成**欠条**，挂在两个人的账上。判定只看**线程里最新的一条**：
+
+- `📌 等你回`：**你欠对方一个答复**。最新一条是发给你的 `request` / `question` / `blocker` / `review` / `handoff`。
+- `⏳ 你在等`：最新一条是你发出去的同类消息。别人欠你答复，你不用做事，只看进度。
+
+`response` 不产生欠条 —— 别人回你一句「我倾向 B」，你不欠他什么。所以**追问要新发一条
+`request`，不要塞在 `reply` 的正文里**：`reply` 恒为 `response`，塞在里面的问题不会变成欠条，会烂掉。
+
+欠条**不靠你记**：你跑的任意一条命令，尾巴都会把它重新念一遍；`team inbox` 第一屏就是它。
+所以「我发完问题就去干别的，回来忘了看」这件事，会被下一条命令顶回眼前。
+
+| # | 规则 |
+|:--|:--|
+| **E1** | 看到 `📌 等你回` 就**当场处理**，不要留到「等会儿」。处理只有三种：`msg reply`、`msg decline --reason`、`msg close`。`msg ack` 只是「我看见了」，**不解除欠条**。 |
+| **E2** | 问人必须带 `--expects "我要他回什么"`，一句话。省掉的那一轮来回，就是用户少当一次传话筒。 |
+| **E3** | **拒绝比沉默便宜。** 不接这个活、不同意这个方案，就 `msg decline --reason "..."`。沉默是最坏的状态：对方分不清你没看到、在忙、还是不同意，只好去问用户。 |
+| **E4** | 找人不猜名字：`--to role:reviewer` / `--to cap:rust` 由系统解析到当下在岗的人。解析不到会**明确报错并列出在岗名单**——别自己随便挑一个发。 |
+| **E5** | 结论进字段不进正文：`--verdict approved\|changes_requested\|comment`。让对端能程序化判定，而不是读自然语言猜。 |
+| **E6** | 等人用 `team wait --timeout 5m`，**不要 10 秒一轮地短等**。短等是纯 token 浪费，还会把上下文搅浑。 |
+| **E7** | 出现 `⚠ 你和 X 互相在等` 就是死锁：两边都不会动。**必须自己拍板，或先回一条打破僵局**，不许继续干等，更不许把这事丢回给用户。 |
+
+一分钟版本：
+
+```bash
+team inbox                                   # 第一屏就是欠条
+team msg send --to role:reviewer --type review --task TASK-007 \
+     --subject "登录接口" --body "两处改动" --expects "能否合入，不能的话要改哪几条"
+team wait --timeout 5m --from 老金           # 长等一次，别短等十次
+team msg reply MSG-003 --body "改完再合" --verdict changes_requested
+team msg decline MSG-005 --reason "这块归 backend，不在我的范围"   # 不接就明确拒绝
+```
+
+## 事件流
+
 - `team event list --since <N>`：追加式事件流，只增不改（数据库里有触发器挡 UPDATE/DELETE）。
 - `team wait --timeout 5m --event TASK_COMPLETED`：阻塞等自己关心的下一条事件，别用 sleep 轮询烧 token。
-- `team inbox`：一次拿全 —— 我的任务、未读消息、参与中的任务、阻塞、新通知。
-- `team next`：我下一步该干什么的建议。
+- `team inbox`：一次拿全 —— 欠条、我的任务、未读消息、参与中的任务、阻塞、新通知。
+- `team next`：我下一步该干什么的建议（欠的回复排在最前面）。
 
 ## 写命令的幂等
 
@@ -723,6 +948,8 @@ team batch "task create 补空态页 --role frontend | task claim TASK-002 | tas
 
 | 想干的事 | 命令 |
 |:--|:--|
+| 判协作模式 | `team mode`（看生效值与判据）· `team mode set solo --reason "..."` |
+| 下班 / 上班 | `team off --reason "今天收工"` · `team on` |
 | 加入项目 | `team join --name 老金 --platform doubao --role backend` |
 | 我是谁 | `team whoami` |
 | 建任务 | `team task create "标题" --role backend --priority high --description "..." --accept "..."` |
@@ -735,6 +962,9 @@ team batch "task create 补空态页 --role frontend | task claim TASK-002 | tas
 | 开/锁里程碑 | `team milestone create "上线二阶段" --due 2026-12-31` · `team milestone lock MS-001` |
 | 自己的活自己验 | `team task create "..." --review self` |
 | 记坑 / 看坑 | `team pit add "标题" --body "现象+绕法"` · `team pit list` |
+| 发消息 / 问人 | `team msg send --to role:reviewer --type review --expects "要什么"` |
+| 回 / 拒 / 结案 | `team msg reply MSG-003 --body "..."` · `team msg decline MSG-003 --reason "..."` · `team msg close MSG-003` |
+| 看谁欠谁 | `team inbox`（第一屏就是欠条） |
 | 查身份要求 | `team access` |
 | 汇报阻塞 | `team task block TASK-001 --reason "等前端接口"` |
 | 记决策 | `team decision propose "用 SQLite 不引服务端" --scope db` |
@@ -747,12 +977,20 @@ team batch "task create 补空态页 --role frontend | task claim TASK-002 | tas
 
 ## 别做的事
 
+- 别在没判协作模式的情况下开工：规则不同，代价也不对称（见开头）。
+- 别拿「我按单人模式跑」当省掉 `claim` 的理由——库里可能有别人，状态机也不给后门。
 - 别直接 `sqlite3` 改 `state/team.db`，绕过了事件与通知，其他 Agent 会看不到你的动作。
 - 别手改 `TASKS.md` 和本文件，下次写命令就被覆盖。
 - 别把 token 写进项目目录或提交到 git。
 - 别在没 `claim` 的情况下直接 `start`：状态机不允许，会报 `TASK_STATE_INVALID`。
 - 被 `MILESTONE_LOCKED` 挡住，说明这个范围已经冻结：另开里程碑，别想着绕过。
 - 别把整段调试日志塞进坑：坑是路标，正文有字数上限，会被拒。
+- 别自己判断「我没活就下班」：`team off` 只在用户明确说了之后执行。你不声不响地下班，
+  用户以为你还在，活就没人接了。
+- 别用「删掉 Agent」代替下班：删身份会丢掉历史归属，`off` 才是可逆的暂停。
+- 别用 `msg ack` 代替回复：`ack` 只是「我看见了」，欠条照样挂在你名下。
+- 别对消息保持沉默：不接就 `msg decline --reason`。沉默会让对方只好去问用户。
+- 别把问题发给「一个名字」就以为完事：对方可能已下班。优先 `--to role:xxx`，系统会跳过下班的人。
 
 ## 出问题先看这里
 
@@ -762,6 +1000,7 @@ team batch "task create 补空态页 --role frontend | task claim TASK-002 | tas
 | `AUTH_FAILED` | 本机没凭证或与库内哈希不符：`team join --name <名字> --rotate` |
 | `TASK_ALREADY_CLAIMED` | 被别人抢先，`team task available` 换一个 |
 | `TASK_STATE_INVALID` | 状态机不允许该动作，看上面的状态图 |
+| `AGENT_OFF_DUTY` | 目标已下班，不接派活；确实要派加 `--force`（卡挂到他上班） |
 | schema 版本高于程序 | CLI 太旧，`team update apply` |
 
 项目：`{project}` · schema v{schema} · 文档版本 v{docs}
@@ -774,17 +1013,34 @@ team batch "task create 补空态页 --role frontend | task claim TASK-002 | tas
     body
 }
 
-/// 给 `team render --check` 用：看板上内容是否已是最新
-pub fn is_rendered(root: &Path) -> Result<bool> {
+/// 第一处内容差异（期望行，实际行）。没有差异返回 None。
+/// 只报一处：`--check` 的目的是提醒「该重算了」，不是出 diff 报告，
+/// 但一句「哪行不一样」能省掉一轮瞎猜。
+pub fn first_mismatch(root: &Path) -> Result<Option<(String, String)>> {
     let config = project::load_config(root)?;
     let conn = db::open_migrated(&project::db_path(root))?;
     let schema = db::migrate::current_version(&conn)?;
     let board = collect(&conn)?;
     let expected = tasks_markdown(&config.project.name, &config.project.id, schema, &board);
     let actual = std::fs::read_to_string(tasks_path(root)).unwrap_or_default();
-    // 生成时间和"3s 前"这类相对时间每秒都在变，它们不是内容差异。
-    // 不抹平的话 render --check 会一直喊过期，等于这个命令没用。
-    Ok(normalize(&expected) == normalize(&actual))
+    let expected = normalize(&expected);
+    let actual = normalize(&actual);
+    if expected == actual {
+        return Ok(None);
+    }
+    let mut left = expected.lines();
+    let mut right = actual.lines();
+    loop {
+        match (left.next(), right.next()) {
+            (Some(a), Some(b)) if a == b => continue,
+            (a, b) => {
+                return Ok(Some((
+                    a.unwrap_or("（文件结束）").to_string(),
+                    b.unwrap_or("（文件结束）").to_string(),
+                )))
+            }
+        }
+    }
 }
 
 /// 比较用的归一化：丢掉生成时间那行，把相对时间抹成 `~`
@@ -794,38 +1050,55 @@ fn normalize(text: &str) -> String {
         if line.starts_with("自动生成于") {
             continue;
         }
-        out.push_str(&scrub_relative_time(line));
+        let line = scrub_relative_time(line);
+        // Agent 的状态列是瞬时的：`offline` 由 last_seen 超阈值推导出来，同一份数据
+        // 早上是 `idle`、下午是 `offline`、有人在干活又变 `working`。这类值跟「3s 前」
+        // 一样属于时间噪声，不比；要准确状态用 `team agents`。
+        out.push_str(&scrub_agent_status(&line));
         out.push('\n');
     }
     out
 }
 
+/// 把 Agent 状态列（`| idle |` / `| offline |` 这类整格）抹成 `| ~ |`。
+/// 只认这几个固定词，任务状态列用的是徽标（`⏳ 待认领`），不会被误伤。
+fn scrub_agent_status(line: &str) -> String {
+    let mut out = line.to_string();
+    for status in ["idle", "working", "blocked", "waiting", "offline", "off"] {
+        out = out.replace(&format!("| {status} |"), "| ~ |");
+    }
+    out
+}
+
 /// 把 `3s 前` / `1m 20s 前` 抹成 `~`
+///
+/// 必须把时间片段本身截掉，只弹尾部空格是不够的：`0s 前` 会变成 `0s~`，
+/// 而 `0s` 和 `1s` 是两个值 —— 秒针一跳，`render --check` 就误报过期。
 fn scrub_relative_time(line: &str) -> String {
-    let chars: Vec<char> = line.chars().collect();
-    let mut out = String::new();
-    let mut index = 0;
-    while index < chars.len() {
-        if chars[index] == '前' {
-            let mut start = index;
-            while start > 0
-                && (chars[start - 1].is_ascii_digit()
-                    || matches!(chars[start - 1], 's' | 'm' | 'h' | 'd' | ' '))
-            {
-                start -= 1;
+    let mut out: Vec<char> = Vec::new();
+    for ch in line.chars() {
+        if ch == '前' {
+            // 从已产出的尾部往回吃「1m 20s」这一串
+            let mut start = out.len();
+            while start > 0 {
+                let prev = out[start - 1];
+                if prev.is_ascii_digit() || matches!(prev, 's' | 'm' | 'h' | 'd' | ' ') {
+                    start -= 1;
+                } else {
+                    break;
+                }
             }
             // 必须真的吃到数字，否则"原因: 前"这种正文会被误伤
-            if start < index && chars[start..index].iter().any(|c| c.is_ascii_digit()) {
-                while out.ends_with(' ') {
+            if out[start..].iter().any(|c| c.is_ascii_digit()) {
+                out.truncate(start);
+                while out.last() == Some(&' ') {
                     out.pop();
                 }
                 out.push('~');
-                index += 1;
                 continue;
             }
         }
-        out.push(chars[index]);
-        index += 1;
+        out.push(ch);
     }
-    out
+    out.into_iter().collect()
 }

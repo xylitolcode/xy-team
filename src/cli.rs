@@ -157,6 +157,22 @@ pub enum Command {
     /// 推荐下一步该干什么（只给建议）
     Next,
 
+    /// 工作模式：并发 / 接力 / 单人，默认 auto 现算。软约束，只改默认值与提示
+    Mode {
+        #[command(subcommand)]
+        action: Option<ModeCmd>,
+    },
+
+    /// 下班：声明不接活。别人不再给你派活，但身份、任务、消息都留着
+    Off {
+        /// 为什么下班，一句话，别的 Agent 会看到
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
+    /// 上班：撤掉下班标记，重新接活
+    On,
+
     /// 输出 Agent 需要的上下文
     Context {
         #[arg(long)]
@@ -256,7 +272,7 @@ pub enum UpdateCmd {
 pub enum MsgCmd {
     /// 发送消息
     Send {
-        /// 收件 Agent 名称
+        /// 收件人：名字，或 role:reviewer / cap:rust 这类「谁能干这活」
         #[arg(long)]
         to: String,
         #[arg(long = "type", default_value = "request")]
@@ -269,6 +285,12 @@ pub enum MsgCmd {
         /// 正文；不给则从 stdin 读
         #[arg(long)]
         body: Option<String>,
+        /// 机器可读的结论：approved / changes_requested / comment
+        #[arg(long)]
+        verdict: Option<String>,
+        /// 一句话说明「我要你回什么」。问人的时候务必带上，省一轮来回
+        #[arg(long)]
+        expects: Option<String>,
     },
     /// 列出我的消息
     List {
@@ -286,7 +308,19 @@ pub enum MsgCmd {
         msg: String,
         #[arg(long)]
         body: Option<String>,
+        /// 机器可读的结论：approved / changes_requested / comment
+        #[arg(long)]
+        verdict: Option<String>,
     },
+    /// 拒绝：不接这个活 / 不同意这个方案。必须给理由，拒绝后自动结案
+    Decline {
+        msg: String,
+        /// 为什么拒绝，一句话。对方会直接看到
+        #[arg(long)]
+        reason: String,
+    },
+    /// 结案：这事聊完了，别再挂着。会话双方都能关
+    Close { msg: String },
     /// 确认收到
     Ack { msg: String },
     /// 标记已解决
@@ -327,9 +361,10 @@ pub enum TaskCmd {
         /// 归属里程碑，不给就跟着父任务走
         #[arg(long, value_name = "MILESTONE")]
         milestone: Option<String>,
-        /// 审核方式：cross（别人验）/ self（自己验）/ auto（提交即完成）
-        #[arg(long = "review", default_value = "cross", value_name = "MODE")]
-        review_mode: String,
+        /// 审核方式：cross（别人验）/ self（自己验）/ auto（提交即完成）。
+        /// 不给就按当前工作模式取默认：单人 → self，其余 → cross
+        #[arg(long = "review", value_name = "MODE")]
+        review_mode: Option<String>,
     },
     /// 列出任务
     List {
@@ -378,6 +413,9 @@ pub enum TaskCmd {
         task: String,
         #[arg(long)]
         to: String,
+        /// 目标已下班也照派：卡挂在他名下，等他上班再干
+        #[arg(long)]
+        force: bool,
     },
     /// 开始执行
     Start { task: String },
@@ -497,6 +535,20 @@ pub enum PitCmd {
     Resolve { pit: String },
     /// 坑又冒出来了，重新打开
     Reopen { pit: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ModeCmd {
+    /// 显示当前模式与判据（同 `team mode`）
+    Show,
+    /// 锁定模式；`auto` 交回给现算
+    Set {
+        /// auto / concurrent / sequential / solo
+        mode: String,
+        /// 为什么改，写进事件流
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]

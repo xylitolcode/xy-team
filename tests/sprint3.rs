@@ -94,6 +94,50 @@ fn send(s: &Sandbox, from: &str, to: &str, subject: &str) -> String {
 // ---------------------------------------------------------------- 用例
 
 #[test]
+fn message_verdict_and_reply_state_machine() {
+    let s = Sandbox::new("mverdict");
+    s.join("backend", "backend");
+    s.join("frontend", "frontend");
+
+    // 审查消息带结论：机器可读，不用让对端去 body 里猜
+    let v = s.json(
+        "backend",
+        &[
+            "msg", "send", "--to", "frontend", "--type", "review", "--subject", "看一下",
+            "--body", "改了两处", "--verdict", "approved",
+        ],
+    );
+    assert_eq!(at(&v, &["data", "message", "verdict"]).as_str().unwrap(), "approved");
+    assert_eq!(at(&v, &["data", "message", "code"]).as_str().unwrap(), "MSG-001");
+
+    // 非法结论直接拒，别存进去当自由文本
+    let (exit, err) = s.fail(
+        "backend",
+        &["msg", "send", "--to", "frontend", "--subject", "x", "--body", "y", "--verdict", "lgtm"],
+    );
+    assert_eq!(exit, Some(2));
+    assert_eq!(at(&err, &["error", "code"]).as_str().unwrap(), "USAGE_ERROR");
+
+    // 回复即已读：原消息不该还挂 pending
+    let reply = s.json(
+        "frontend",
+        &["msg", "reply", "MSG-001", "--body", "还得改一处", "--verdict", "changes_requested"],
+    );
+    assert_eq!(at(&reply, &["data", "message", "verdict"]).as_str().unwrap(), "changes_requested");
+
+    let list = s.json("backend", &["msg", "list"]);
+    let messages = at(&list, &["data", "messages"]).as_array().unwrap();
+    let original = messages.iter().find(|m| m["code"] == "MSG-001").unwrap();
+    assert_eq!(original["status"].as_str().unwrap(), "acknowledged", "回复之后原消息应是已读");
+
+    // 已解决的会话不再接受回复，要接着说就新发一条
+    s.json("backend", &["msg", "resolve", "MSG-001"]);
+    let (exit, err) = s.fail("frontend", &["msg", "reply", "MSG-001", "--body", "还有一个问题"]);
+    assert_eq!(exit, Some(1));
+    assert_eq!(at(&err, &["error", "code"]).as_str().unwrap(), "MESSAGE_STATE_INVALID");
+}
+
+#[test]
 fn message_send_list_and_fields() {
     let s = Sandbox::new("msg");
     s.join("backend", "backend");

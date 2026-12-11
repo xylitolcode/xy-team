@@ -9,6 +9,11 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (3, include_str!("../../migrations/0003_participants.sql")),
     (4, include_str!("../../migrations/0004_milestone_pit.sql")),
     (5, include_str!("../../migrations/0005_tail_cursor.sql")),
+    (6, include_str!("../../migrations/0006_cursor_per_filter.sql")),
+    (7, include_str!("../../migrations/0007_message_verdict.sql")),
+    (8, include_str!("../../migrations/0008_project_mode.sql")),
+    (9, include_str!("../../migrations/0009_agent_duty.sql")),
+    (10, include_str!("../../migrations/0010_message_closed_loop.sql")),
 ];
 
 #[derive(Debug, Clone)]
@@ -54,4 +59,93 @@ pub fn migrate(conn: &mut Connection) -> Result<MigrateReport> {
     }
 
     Ok(MigrateReport { from, to: current_version(conn)?, applied })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 停在 v9 的库：迁移 1..=9 全部应用过，user_version 也回拨到 9
+    fn conn_at_v9() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        for (version, sql) in MIGRATIONS {
+            if *version > 9 {
+                break;
+            }
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 9i64).unwrap();
+        conn
+    }
+
+    fn seeded_v9() -> Connection {
+        let conn = conn_at_v9();
+        conn.execute(
+            "INSERT INTO agents (id, name, role, capabilities, status, token_hash, last_seen_at, created_at)
+             VALUES ('a1', 'a1', NULL, '[]', 'idle', 'h1', 0, 0),
+                    ('a2', 'a2', NULL, '[]', 'idle', 'h2', 0, 0)",
+            [],
+        )
+        .unwrap();
+        // 已结案的老消息：replied_at 有值
+        conn.execute(
+            "INSERT INTO messages (id, code, from_agent, to_agent, type, subject, body, status, created_at, replied_at)
+             VALUES ('m1', 'MSG-001', 'a1', 'a2', 'request', 's', 'b', 'resolved', 100, 150)",
+            [],
+        )
+        .unwrap();
+        // 还挂着的回复
+        conn.execute(
+            "INSERT INTO messages (id, code, from_agent, to_agent, type, subject, body, status, created_at, parent_id)
+             VALUES ('m2', 'MSG-002', 'a2', 'a1', 'response', 's', 'b', 'pending', 160, 'm1')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    fn opt_i64(conn: &Connection, sql: &str) -> Option<i64> {
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn v10_backfills_closed_at_only_for_settled_rows() {
+        let mut conn = seeded_v9();
+        let report = migrate(&mut conn).unwrap();
+        assert_eq!(report.to, 10);
+        assert_eq!(report.applied, vec![10]);
+
+        assert_eq!(
+            opt_i64(&conn, "SELECT closed_at FROM messages WHERE id = 'm1'"),
+            Some(150),
+            "已结案的老消息要补上结案时间，优先取 replied_at"
+        );
+        assert_eq!(
+            opt_i64(&conn, "SELECT closed_at FROM messages WHERE id = 'm2'"),
+            None,
+            "还挂着的老消息不能被误标成结案"
+        );
+    }
+
+    #[test]
+    fn v10_backfills_thread_roots() {
+        let mut conn = seeded_v9();
+        migrate(&mut conn).unwrap();
+
+        let root1: String =
+            conn.query_row("SELECT root_id FROM messages WHERE id = 'm1'", [], |r| r.get(0)).unwrap();
+        let root2: String =
+            conn.query_row("SELECT root_id FROM messages WHERE id = 'm2'", [], |r| r.get(0)).unwrap();
+        assert_eq!(root1, "m1", "根消息自己就是根");
+        assert_eq!(root2, "m1", "回复要指回根，而不是指回自己");
+    }
+
+    #[test]
+    fn migration_is_idempotent_at_v10() {
+        let mut conn = seeded_v9();
+        migrate(&mut conn).unwrap();
+        let again = migrate(&mut conn).unwrap();
+        assert!(again.applied.is_empty(), "已经是最新版就什么也不做");
+        assert_eq!(again.to, 10);
+    }
 }
