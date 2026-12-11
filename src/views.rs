@@ -16,6 +16,8 @@ pub struct Inbox {
     pub notifications: Vec<Notice>,
     pub blocked: Vec<Task>,
     pub recent_events: Vec<Notice>,
+    /// 还没填的坑，全员共享，顺手带进收件箱
+    pub open_pits: Vec<crate::pits::Pit>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,6 +91,11 @@ pub fn inbox(conn: &Connection, actor: &Agent) -> Result<Inbox> {
         out
     };
     let recent_events = all.into_iter().take(5).collect();
+    // 坑对所有人都开着，收件箱里给个近况，省得每条命令都去独立查
+    let open_pits = crate::pits::list(conn, Some("open"), None)?
+        .into_iter()
+        .take(5)
+        .collect();
 
     Ok(Inbox {
         current_tasks,
@@ -97,6 +104,7 @@ pub fn inbox(conn: &Connection, actor: &Agent) -> Result<Inbox> {
         notifications: unhandled,
         blocked,
         recent_events,
+        open_pits,
     })
 }
 

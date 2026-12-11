@@ -1,8 +1,8 @@
-<!-- team-cli-docs v1 · schema v3 · 自动生成，请勿手改 -->
+<!-- team-cli-docs v2 · schema v4 · 自动生成，请勿手改 -->
 
 # xy-team · 任务看板
 
-自动生成于 2026-12-10 12:16 UTC · 数据源 `.agent-team/state/team.db`
+自动生成于 2026-12-11 12:08 UTC · 数据源 `.agent-team/state/team.db`
 
 > 这个文件由 `team` CLI 生成，改它没用：任何写命令都会整份重写。
 > 要动任务请用 `team task ...`，看板会跟着更新。
@@ -16,12 +16,12 @@
 <details>
 <summary><b>✅ 已完成 · 4</b>（点开看明细）</summary>
 
-| 任务 | 标题 | 优先级 | 负责人 | 参与者 | 更新 |
-|:--|:--|:--|:--|:--|--:|
-| `TASK-001` | 落地 --request-id 幂等 | 🟠 high | main-agent | — | 3h 前 |
-| `TASK-002` | 补 task assign（人类指派任务） | 🟡 normal | main-agent | — | 3h 前 |
-| `TASK-003` | release 打包与安装 | 🟡 normal | main-agent | — | 2h 前 |
-| `TASK-004` | README 与实际输出逐条复核 | 🟢 low | main-agent | — | 1h 前 |
+| 任务 | 标题 | 优先级 | 负责人 | 参与者 | 归属 | 更新 |
+|:--|:--|:--|:--|:--|:--|--:|
+| `TASK-001` | 落地 --request-id 幂等 | 🟠 high | main-agent | — | — | 1d 前 |
+| `TASK-002` | 补 task assign（人类指派任务） | 🟡 normal | main-agent | — | — | 1d 前 |
+| `TASK-003` | release 打包与安装 | 🟡 normal | main-agent | — | — | 1d 前 |
+| `TASK-004` | README 与实际输出逐条复核 | 🟢 low | main-agent | — | — | 1d 前 |
 
 </details>
 
@@ -29,8 +29,8 @@
 
 | 名字 | 平台 | 角色 | 状态 | 最近活跃 |
 |:--|:--|:--|:--|--:|
-| human | — | human | offline | 1h 前 |
-| main-agent | — | backend | idle | 5m 前 |
+| human | — | human | offline | 1d 前 |
+| main-agent | — | backend | offline | 23h 前 |
 
 ## 📌 已定决策
 
@@ -41,4 +41,4 @@
 
 ---
 
-<sub>项目 ID `4eea2f2e-1149-41d3-9a3f-e7da9734b9d9` · schema v3 · `team render` 可手工重算本文件</sub>
+<sub>项目 ID `4eea2f2e-1149-41d3-9a3f-e7da9734b9d9` · schema v4 · `team render` 可手工重算本文件</sub>

@@ -265,7 +265,7 @@ team update apply --manifest x.json  # 走本地清单，离线用
 |---|---|---|
 | id | TEXT | 任务 UUID |
 | code | TEXT | `TASK-001`，唯一 |
-| parent_id | TEXT | 父任务 |
+| parent_id | TEXT | 父任务；有值就是子任务（schema v4 起由 `--parent` 写入） |
 | title | TEXT | 标题 |
 | description | TEXT | 描述 |
 | role | TEXT | 需要的角色 |
@@ -274,13 +274,16 @@ team update apply --manifest x.json  # 走本地清单，离线用
 | status | TEXT | 见第 6 节 |
 | acceptance_criteria | TEXT | JSON 数组 |
 | block_reason | TEXT | 最近一次阻塞原因 |
+| milestone_id | TEXT | 归属里程碑，外键到 `milestones`（schema v4） |
+| review_mode | TEXT | `cross`（默认，别人验）/ `self`（自己验）/ `auto`（提交即完成）（schema v4） |
+| completed_by | TEXT | 谁收的尾（schema v4） |
 | created_by | TEXT | 创建者 |
 | created_at | INTEGER | 创建时间 |
 | updated_at | INTEGER | 更新时间 |
 | submitted_at | INTEGER | 提交时间 |
 | completed_at | INTEGER | 完成时间 |
 
-索引：`(status, priority)`、`(assignee, status)`。
+索引：`(status, priority)`、`(assignee, status)`、`parent_id`、`milestone_id`。
 
 ## 4.3.1 task_participants（schema v3 新增）
 
@@ -429,6 +432,60 @@ BEGIN SELECT RAISE(ABORT, 'events is append-only'); END;
 
 `team task create` 在事务内 `UPDATE counters SET value = value + 1 RETURNING value`，据此生成 `TASK-003`。不用 `MAX(code)+1`，那种写法在并发下会撞号。
 
+## 4.12 milestones（schema v4 新增）
+
+给拆任务一个终点。里程碑是"这批就到这儿"的边界，锁定后范围内不再收新卡。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| id | TEXT | UUID |
+| code | TEXT | `MS-001`，唯一 |
+| title | TEXT | 标题 |
+| description | TEXT | 说明 |
+| status | TEXT | `open` / `locked` |
+| due_at | INTEGER | 截止时间（UTC 秒，可空） |
+| created_by | TEXT | 创建者 |
+| created_at | INTEGER | 创建时间 |
+| locked_at | INTEGER | 锁定时间 |
+| locked_by | TEXT | 锁定人 |
+
+规则：
+
+- `lock` 之后，该里程碑下的**新建任务**与**新子任务**一律返回 `MILESTONE_LOCKED`。
+  继续拆的正确姿势是另开一个里程碑——边界变了要留痕，不能悄悄加码。
+- 锁定/解锁权限：里程碑创建者，或 `human` / `reviewer` / `lead`。
+- 子任务默认继承父任务的里程碑，所以父任务在锁定的里程碑里，子任务自动被挡住。
+- 任务归属用 `tasks.milestone_id`，不另建关联表：一个任务只属于一个里程碑，多对多在这里没有意义。
+
+## 4.13 pits（schema v4 新增）
+
+项目坑：全员共享的踩坑记录。**读公开，写署名，单条限字。**
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| id | TEXT | UUID |
+| code | TEXT | `PIT-001`，唯一 |
+| title | TEXT | 一句话说清是什么坑 |
+| body | TEXT | 现象 + 绕法 |
+| tags | TEXT | JSON 数组 |
+| task_id | TEXT | 关联任务，可空 |
+| status | TEXT | `open` / `resolved` |
+| created_by | TEXT | 记录人（写身份由 token 校验，不靠自称） |
+| created_at | INTEGER | 记录时间 |
+| resolved_by | TEXT | 填坑人 |
+| resolved_at | INTEGER | 填坑时间 |
+
+字数上限写在项目的 `config.toml` 里，默认 300 字正文 / 60 字标题：
+
+```toml
+[limits]
+pit_max_chars = 300
+pit_title_chars = 60
+```
+
+超限直接拒绝并告诉调用方要砍多少字（`USAGE_ERROR`，details 带 `chars` 与 `limit`）。
+理由很实际：坑是路标，不是存档；不限字的话，第一个往里倒调试日志的人就把整块板废了。
+
 ---
 
 # 5. 身份与权限
@@ -446,12 +503,12 @@ BEGIN SELECT RAISE(ABORT, 'events is append-only'); END;
 ## 5.2 身份解析顺序
 
 ```text
---agent <name>  >  TEAM_AGENT_ID  >  credentials/<project_uuid>/default
+--agent <name>  >  TEAM_AGENT_ID
 ```
 
-三者都只是"用哪一份凭证文件"的选择器，不构成身份证明。指向的 token 对不上 `token_hash`，命令直接拒绝。这样同机同 OS 用户跑三个 Agent（Claude Code / Codex / Cursor）也不会串身份——初稿第 10 节说的"不能只依赖名称"和文末给出的环境变量优先级是自相矛盾的，这里以 token 校验为准。
+两者都只是"用哪一份凭证文件"的选择器，不构成身份证明。指向的 token 对不上 `token_hash`，命令直接拒绝。**没有本机默认身份**——同机同 OS 用户跑三个 Agent（Claude Code / Codex / Cursor）共用项目目录时，任何"默认身份"都会把 A 的写命令静默记到 B 头上。`TEAM_TOKEN` 环境变量优先级最高，由调度器逐进程注入。
 
-`team join` 对已存在的 name 不覆盖凭证，复用已有记录；轮换凭证必须显式 `--rotate`。
+`team join` 对已存在的 name 不覆盖凭证，复用已有记录；轮换凭证必须显式 `--rotate`。**`join` 本身不校验身份**——它是建立身份的命令，先有身份才能 join 就是鸡生蛋。
 
 名字之外还有 `platform`：它不是身份依据，只是描述"这个 Agent 跑在哪个客户端"。所以同一个名字可以用 `--platform` 补记或纠正，不需要换凭证；换平台要换身份，就换个名字重新 `join`。
 
@@ -466,6 +523,22 @@ BEGIN SELECT RAISE(ABORT, 'events is append-only'); END;
 **禁止：** Agent 修改他人负责的任务、冒充其他 Agent 写数据、把决策置为 `accepted`。所有写操作以 token 解析出的 `actor` 落库，命令行传入的 `from` 参数一律忽略。
 
 V1 不做跨机器身份认证。
+
+## 5.4 命令 × 身份矩阵
+
+代码里只有一张表（`ACCESS_ROWS`）回答"这条命令要不要身份"，`team access` 就是把它打出来。
+三种取值：
+
+- `not-needed`：压根不看身份。`init` / `join` / `agents` / `schema` / `access` / `render` / `export` / `import` / `gc` / `update`。
+- `optional`：有身份就带上"我的"视角，没有也放行。`task list|show|tree|deps`、`milestone list|show`、`pit list|show`、`decision list|export`、`event list`。
+- `required`：会改账本，必须有身份。其余全部（认领、推进状态、发消息、记坑、锁里程碑、提决策…）。
+
+两个容易踩的点已经处理掉：
+
+1. **`join` 不再要求身份**。`join` 是建立身份的命令，且它早期在带 `--request-id` 时会被幂等层先校验身份，形成"先有身份才能建身份"的死锁。现在幂等键在 `not-needed` 命令上使用匿名作用域（`@anonymous`），不再拦截。
+2. **查询类命令不再被迫传 `--agent`**。之前 `decision list`、`event list`、`gc` 都会先跑一次强制认证，只读场景被挡在门外；现在按矩阵降级为 optional / not-needed。
+
+表里查不到的命令一律按 `required` 处理——宁可多要一个身份，也不把写命令记到别人头上。
 
 ---
 
@@ -487,14 +560,17 @@ V1 不做跨机器身份认证。
 | in_progress | `task block` | blocked | assignee |
 | blocked | `task start` | in_progress | assignee |
 | in_progress | `task submit` | submitted | assignee |
-| submitted | `task review` | reviewing | 审核者 / Human |
-| submitted | `task complete` | completed | 审核者 / Human（直接验收，跳过审核） |
-| reviewing | `task complete` | completed | 审核者 / Human |
-| reviewing | `task reject` | in_progress | 审核者 / Human（写入原因） |
+| in_progress | `task submit` | completed（`--review auto` 直通） | assignee |
+| submitted | `task review` | reviewing | 审核者 / Human / assignee（仅 `--review self`） |
+| submitted | `task complete` | completed | 审核者 / Human / assignee（仅 `--review self`） |
+| reviewing | `task complete` | completed | 审核者 / Human / assignee（仅 `--review self`） |
+| reviewing | `task reject` | in_progress | 审核者 / Human / assignee（仅 `--review self`）（写入原因） |
 | available…submitted | `task cancel` | cancelled | Human |
 | claimed | `task release` | available | assignee 或 Human |
 
 任何不在表内的迁移一律报 `TASK_STATE_INVALID`，不做隐式纠正。校验与更新在同一个事务内完成，更新语句带 `WHERE id = ? AND status = ?`，`changes() == 1` 才算成功。
+
+收尾前还有一道守卫：任务有未收尾子任务（非 `completed` / `cancelled`）时，`complete` 与 `auto` 直通都返回 `TASK_STATE_INVALID`，details 里列出挡路的子任务编号。这是"漏活"最容易发生的地方，宁可让调用方多跑两条命令。
 
 ## 6.3 并发认领
 
@@ -594,7 +670,11 @@ team agents
 ```bash
 team task create "实现登录 API" --role backend --priority high \
   --description "POST /auth/login" --accept "错误码齐全" --accept "有并发测试"
-team task list [--status available] [--role backend] [--mine] [--participating]
+team task create "补一版迁移脚本" --parent TASK-001          # 子任务，继承父任务的里程碑
+team task create "改一行文案" --review auto                  # 提交即完成
+team task create "独立改造" --review self --milestone MS-001  # 自己的活自己验
+team task list [--status available] [--role backend] [--mine] [--participating] [--milestone MS-001]
+team task tree TASK-001
 team task available
 team task show TASK-001
 team task join TASK-001 --role review
@@ -613,6 +693,12 @@ team task release TASK-001
 ```
 
 `--accept` 可重复，落进 `acceptance_criteria` 数组；`--priority` 缺省 `normal`。`assign` 只有创建者 / human / reviewer / lead 能用，且目标 Agent 的角色必须与任务要求的 `role` 一致，差一个就 `PERMISSION_DENIED`。
+
+`--parent` 把新卡挂到已有任务下，成为子任务；父任务已收尾（`completed` / `cancelled`）时拒绝。`--milestone` 指定归属，不写就继承父任务的里程碑；里程碑已锁定时返回 `MILESTONE_LOCKED`，新的任务和子任务都进不来。
+
+`--review` 决定谁来验收：`cross`（默认，创建者 / reviewer / human / lead）、`self`（负责人自己）、`auto`（`submit` 直接 completed）。`self` 的动机很实在：Agent 做完自己的活就该自己验，别让用户在聊天窗口里当传话筒去喊另一个 Agent 来审。
+
+`tree` 打整棵子树（父任务 + 逐层缩进的子任务），顺带给出"未收尾几个"，交接时一眼看完还差哪几块。
 
 `show` 一次给全：描述、验收标准、阻塞原因、参与者、依赖、近期事件——Agent 接手任务前先跑它，比连查四个命令省事。
 
@@ -739,10 +825,34 @@ team render --check      # 只检查看板是不是最新的，不写文件
 
 两个文件都由 CLI 生成，**不鼓励手改**：
 
-- `TASKS.md`：任务看板。顶部一行汇总（进度条 + 各状态数量），然后按状态分组：进行中 / 已认领待开工 / 待认领 / 阻塞 / 待审核，已完成和已取消收进 `<details>` 折叠，免得刷屏。有依赖时附一张 mermaid 依赖图（GitHub、飞书都能直接渲染），最后是队友名册与已定决策。
-- `.agent-team/README.md`：面向 Agent 的自叙述文档——目录里每个文件是什么、身份两层怎么理解、任务状态机、参与者规则、消息与事件、幂等、命令速查、常见错误对照表。
+- `TASKS.md`：任务看板。顶部一行汇总（进度条 + 各状态数量），接着是里程碑表（含锁定状态与完成进度）和项目坑表，然后按状态分组：进行中 / 已认领待开工 / 待认领 / 阻塞 / 待审核，已完成和已取消收进 `<details>` 折叠，免得刷屏。有依赖时附一张 mermaid 依赖图（GitHub、飞书都能直接渲染），最后是队友名册与已定决策。任务表里的「归属」列标出父任务、里程碑、自审/直过与子任务进度。
+- `.agent-team/README.md`：面向 Agent 的自叙述文档——目录里每个文件是什么、身份两层怎么理解、哪些命令要身份、里程碑与子任务、审核方式、坑板与字数上限、任务状态机、参与者规则、消息与事件、幂等、命令速查、常见错误对照表。
 
 生成时机：**任何写命令成功后都会重写 `TASKS.md`**（派生文件，成本是几毫秒）；`README.md` 带版本标记，只在缺失或标记过期时重写，不会每次动它。文档格式版本变了就升 `docs::DOCS_VERSION`，旧文件会自动更新。写文档失败不影响主命令的结果。
+
+## 8.16 里程碑
+
+```bash
+team milestone create "支付对账上线" --due 2026-12-31 --description "二阶段范围"
+team milestone list [--status locked]
+team milestone show MS-001
+team milestone lock MS-001 --reason "范围冻结，不再拆"
+team milestone unlock MS-001
+```
+
+`--due` 接受 `YYYY-MM-DD` 或 Unix 秒，统一折算成 UTC 当天 00:00。`lock` / `unlock` 需要创建者或 `human` / `reviewer` / `lead`；重复锁/解锁是幂等的空操作，不留噪音事件。`show` 会把它名下的任务一并列出。
+
+## 8.17 项目坑
+
+```bash
+team pit add "WAL 在共享盘上锁不住" --body "现象：… 绕法：…" --tags db,fs --task TASK-001
+team pit list [--status open] [--search "WAL"]
+team pit show PIT-001
+team pit resolve PIT-001
+team pit reopen PIT-001
+```
+
+`add` 必须带身份（记在谁头上），正文也可从 stdin 读；超过 `pit_max_chars` 直接拒绝并报出要砍多少字。`list` / `show` 不需要身份——新来的 Agent 还没 join 就能先看坑，这正是坑板的意义。`add` 和 `resolve` 会给其他所有 Agent 发通知。
 
 ---
 
@@ -830,6 +940,8 @@ sleep(interval，默认 1s)
 | 任务 | `TASK_NOT_FOUND`、`TASK_STATE_INVALID`、`TASK_ALREADY_CLAIMED`、`DEPENDENCY_CYCLE` |
 | 消息 | `MESSAGE_NOT_FOUND`、`MESSAGE_STATE_INVALID` |
 | 决策 | `DECISION_NOT_FOUND`、`DECISION_STATE_INVALID` |
+| 里程碑 | `MILESTONE_NOT_FOUND`、`MILESTONE_LOCKED` |
+| 坑 | `PIT_NOT_FOUND` |
 | 快照 | `SNAPSHOT_INVALID`、`SNAPSHOT_VERSION_MISMATCH`、`SNAPSHOT_TARGET_NOT_EMPTY` |
 | 幂等 | `REQUEST_ID_CONFLICT`、`REQUEST_IN_PROGRESS` |
 | 更新 | `NETWORK_ERROR`、`UPDATE_FAILED` |

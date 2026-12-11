@@ -79,10 +79,25 @@ pub enum Command {
     /// 列出已建表结构与 schema 版本
     Schema,
 
+    /// 列出每条命令是否需要身份（排查"为什么非要我先 join"）
+    Access,
+
     /// 任务相关操作
     Task {
         #[command(subcommand)]
         cmd: TaskCmd,
+    },
+
+    /// 里程碑：一组任务的边界，锁定后不再接受新任务
+    Milestone {
+        #[command(subcommand)]
+        cmd: MilestoneCmd,
+    },
+
+    /// 项目坑：全员共享的踩坑记录
+    Pit {
+        #[command(subcommand)]
+        cmd: PitCmd,
     },
 
     /// 消息相关操作
@@ -290,6 +305,15 @@ pub enum TaskCmd {
         /// 验收条件，可重复
         #[arg(long = "accept", value_name = "TEXT")]
         acceptance: Vec<String>,
+        /// 挂到某条任务下，成为它的子任务
+        #[arg(long, value_name = "TASK")]
+        parent: Option<String>,
+        /// 归属里程碑，不给就跟着父任务走
+        #[arg(long, value_name = "MILESTONE")]
+        milestone: Option<String>,
+        /// 审核方式：cross（别人验）/ self（自己验）/ auto（提交即完成）
+        #[arg(long = "review", default_value = "cross", value_name = "MODE")]
+        review_mode: String,
     },
     /// 列出任务
     List {
@@ -303,7 +327,12 @@ pub enum TaskCmd {
         participating: bool,
         #[arg(long)]
         role: Option<String>,
+        /// 只看某个里程碑下的
+        #[arg(long, value_name = "MILESTONE")]
+        milestone: Option<String>,
     },
+    /// 看任务的子树（父任务与其下所有子任务）
+    Tree { task: String },
     /// 列出当前身份可认领的任务
     Available,
     /// 查看单个任务全貌（描述、验收、依赖、参与者、近期事件）
@@ -379,6 +408,65 @@ pub enum TaskCmd {
 
     /// 查看依赖
     Deps { task: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MilestoneCmd {
+    /// 开一个里程碑
+    Create {
+        title: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        /// 截止日期，YYYY-MM-DD 或 Unix 秒
+        #[arg(long, value_name = "DATE")]
+        due: Option<String>,
+    },
+    /// 列出里程碑
+    List {
+        #[arg(long)]
+        status: Option<String>,
+    },
+    /// 看一个里程碑（含它下面的任务）
+    Show { milestone: String },
+    /// 锁定：这个范围不再接受新任务与新子任务
+    Lock {
+        milestone: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// 解锁：重新允许加任务
+    Unlock { milestone: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PitCmd {
+    /// 记一个坑（正文有字数上限）
+    Add {
+        title: String,
+        /// 正文；不给则从 stdin 读
+        #[arg(long)]
+        body: Option<String>,
+        /// 关联任务
+        #[arg(long)]
+        task: Option<String>,
+        /// 标签，逗号分隔
+        #[arg(long)]
+        tags: Option<String>,
+    },
+    /// 列出坑
+    List {
+        #[arg(long)]
+        status: Option<String>,
+        /// 按标题/正文搜索
+        #[arg(long)]
+        search: Option<String>,
+    },
+    /// 看一个坑
+    Show { pit: String },
+    /// 填坑
+    Resolve { pit: String },
+    /// 坑又冒出来了，重新打开
+    Reopen { pit: String },
 }
 
 #[derive(Debug, Subcommand)]

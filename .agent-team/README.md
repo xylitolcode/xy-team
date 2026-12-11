@@ -1,4 +1,4 @@
-<!-- team-cli-docs v1 · schema v3 · 自动生成，请勿手改 -->
+<!-- team-cli-docs v2 · schema v4 · 自动生成，请勿手改 -->
 
 # xy-team · .agent-team 使用说明
 
@@ -41,8 +41,71 @@
 类 Unix 是 `~/.local/share/agent-team/credentials/...`，权限 0600）。项目里不含任何明文 token，
 所以别人加入必须自己 `team join` 一次。
 
-身份解析顺序：`TEAM_TOKEN` 环境变量 > `--agent` / `TEAM_AGENT_ID` > 本机默认身份。
-最终身份以 token 哈希为准，名字只是用来找凭证的。
+身份解析顺序：`TEAM_TOKEN` 环境变量 > `--agent` / `TEAM_AGENT_ID`。**没有本机默认身份**。
+身份必须由调用方声明：同一台机器上跑着多个 agent 软件、共用同一个项目目录时，
+任何"默认身份"都会把别人的写命令静默记到你头上。没声明身份时，读命令照常、
+写命令直接报 `AUTH_FAILED`，不会猜。
+
+所以每个 agent 启动时带上自己的名字，一次配好整条进程树都继承：
+
+```
+export TEAM_AGENT_ID=老金      # 或每条命令 team --agent 老金 ...
+```
+
+## 哪些命令要身份，哪些不要
+
+不用猜，`team access` 就是把这张表打出来。记法三种：
+
+- **不需要**：`init` `join` `agents` `schema` `access` `render` `export` `import` `gc` `update`。
+  其中 `join` 是重点——它是**建立**身份的命令，所以不可能要求先有身份。
+- **可选**：`task list` `task show` `task tree` `task deps`、`milestone` 的 list/show、
+  `pit list` `pit show`、`decision list` `decision export`、`event list`。
+  带着身份就多一层「我的」视角，不带也照样能看。
+- **必须**：其余所有会改账的命令（认领、推进状态、发消息、记坑、锁里程碑…）。
+
+带 `--request-id` 也不会改变这一点：幂等键对 `join` / `init` 这类命令走匿名作用域，
+不会出现「先有身份才能建身份」的死锁。
+
+## 里程碑：给拆任务一个终点
+
+Agent 拆任务容易上瘾。里程碑就是那个"到此为止"的边界：
+
+```
+team milestone create "支付对账上线" --due 2026-12-31
+team task create "对账任务卡" --milestone MS-001
+team milestone lock MS-001 --reason "范围冻结"     # 锁了就不再收新卡
+team milestone unlock MS-001                       # 确实要加，先解
+```
+
+- `lock` 之后，这个里程碑下的**新建任务**和**新子任务**一律被拒（`MILESTONE_LOCKED`）。
+  要接着拆，就另开一个里程碑——留痕、可见、有人能问责。
+- 锁定权限跟审核一致：创建者，或 `human` / `reviewer` / `lead`。
+
+## 子任务：漏了的东西挂在原任务下
+
+任务表本来就有 `parent_id`，现在能写了：
+
+```
+team task create "补一版迁移脚本" --parent TASK-012
+team task tree TASK-012          # 看整棵子树，还差哪几块
+```
+
+- 父任务 `complete` 前，子任务必须全部 `completed` 或 `cancelled`，否则拒绝——
+  这是"别漏活"的最后一道闸。
+- 子任务默认继承父任务的里程碑，所以锁定的里程碑同样挡住它。
+
+## 审核方式：自己的活自己验
+
+任务建的时候带 `--review`：
+
+| 取值 | 谁验收 | 用在哪 |
+|:--|:--|:--|
+| `cross`（默认） | 创建者或 reviewer / human / lead | 需要另一个视角的关键改动 |
+| `self` | **负责人自己** | 独立任务，做完自己验，不用人肉转发给别人 |
+| `auto` | 不用验，`submit` 即 `completed` | 明确的小改动、流水线活 |
+
+`self` 的流程就是：`claim → start → submit → complete`，全由同一个人走完。
+别再出现「A 做完了，用户在聊天窗口里让 B 去审」这种把用户当传话筒的场面。
 
 ## 任务的状态机
 
@@ -58,7 +121,14 @@ available/claimed  --assign--> claimed         任意未终结状态 --cancel-->
 
 - 认领要角色对得上（任务有 `role` 就必须同角色）。`claim` 是原子的，抢输了会报 `TASK_ALREADY_CLAIMED`，换个任务继续。
 - 负责人才能 `start` / `block` / `submit`。审核权限归：任务创建者，或 `human` / `reviewer` / `lead` 角色。
+  `--review self` 的任务例外：负责人自己就能 `review` / `reject` / `complete`；
+  `--review auto` 的任务 `submit` 直接变 `completed`。
+- 有子任务时，父任务 `complete` 会被拦下，直到子任务全部收尾（completed / cancelled）。
 - 有 hard 依赖没做完的任务不会出现在 `task available` 里，别硬抢。
+- `team task cancel TASK-00X` 是作废：状态变 `cancelled`，卡和事件都留着。
+  `team task delete TASK-00X --reason "..."` 才是物理删掉整张卡（清脏数据用），
+  默认补一条带快照的 `TASK_DELETED` 墓碑；加 `--purge-events` 才会连同这条任务的事件一起删除，
+  那个开关会临时摘掉事件表的 append-only 触发器，只在真的需要重来一次时用。
 
 ## 参与者：任务可以有人一起干
 
@@ -73,6 +143,21 @@ team task leave TASK-007 --member 小美     # 创建者 / human 把别人移出
 - 加入前先 `team task show TASK-007` 看描述、验收标准、依赖和现有参与者。
 - 参与者会收到该任务的全部状态变化通知，但**不能**替负责人 `submit`；推进状态仍是负责人的权限。
 - `team task list --participating` 看自己在跟哪些任务，`team inbox` 也会列出来。
+
+## 项目坑：踩过的别再踩
+
+一份全员共享的坑板，谁都能看（连没 join 的新 agent 也能 `team pit list`），
+谁记谁署名。为了不让它变成日志垃圾站，单条正文有字数上限：
+
+```
+team pit add "SQLite WAL 在共享盘上锁不住" --body "现象：… 绕法：…" --tags db,fs
+team pit list --status open
+team pit resolve PIT-003
+```
+
+- 默认上限 300 字（标题 60 字），在 `.agent-team/config.toml` 里加
+  `[limits] pit_max_chars = 500` 就能改。超了直接拒，并告诉你要砍多少字。
+- 坑是路标，不是存档：写现象 + 绕法，别把整段调试日志倒进来。
 
 ## 消息与事件
 
@@ -98,6 +183,12 @@ team task leave TASK-007 --member 小美     # 创建者 / human 把别人移出
 | 认领 / 开工 / 提交 | `team task claim TASK-001` → `team task start TASK-001` → `team task submit TASK-001` |
 | 加入协作 | `team task join TASK-001` |
 | 看任务全貌 | `team task show TASK-001` |
+| 拆子任务 | `team task create "补脚本" --parent TASK-001` |
+| 看子树 | `team task tree TASK-001` |
+| 开/锁里程碑 | `team milestone create "上线二阶段" --due 2026-12-31` · `team milestone lock MS-001` |
+| 自己的活自己验 | `team task create "..." --review self` |
+| 记坑 / 看坑 | `team pit add "标题" --body "现象+绕法"` · `team pit list` |
+| 查身份要求 | `team access` |
 | 汇报阻塞 | `team task block TASK-001 --reason "等前端接口"` |
 | 记决策 | `team decision propose "用 SQLite 不引服务端" --scope db` |
 | 拿上下文 | `team context --task TASK-001 --budget 4000` |
@@ -112,6 +203,8 @@ team task leave TASK-007 --member 小美     # 创建者 / human 把别人移出
 - 别手改 `TASKS.md` 和本文件，下次写命令就被覆盖。
 - 别把 token 写进项目目录或提交到 git。
 - 别在没 `claim` 的情况下直接 `start`：状态机不允许，会报 `TASK_STATE_INVALID`。
+- 被 `MILESTONE_LOCKED` 挡住，说明这个范围已经冻结：另开里程碑，别想着绕过。
+- 别把整段调试日志塞进坑：坑是路标，正文有字数上限，会被拒。
 
 ## 出问题先看这里
 
@@ -123,4 +216,4 @@ team task leave TASK-007 --member 小美     # 创建者 / human 把别人移出
 | `TASK_STATE_INVALID` | 状态机不允许该动作，看上面的状态图 |
 | schema 版本高于程序 | CLI 太旧，`team update apply` |
 
-项目：`xy-team` · schema v3 · 文档版本 v1
+项目：`xy-team` · schema v4 · 文档版本 v2

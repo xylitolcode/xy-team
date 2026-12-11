@@ -14,6 +14,43 @@ pub const VERSION_BANNER: &str = concat!(env!("CARGO_PKG_VERSION"), " (protocol 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectConfig {
     pub project: ProjectMeta,
+    /// 可调上限，缺省就用默认值；项目里写 [limits] 就能覆盖
+    #[serde(default)]
+    pub limits: Limits,
+}
+
+/// 各种"别写太长"的硬上限。单位是字符数（按 Unicode 字符算，不是字节）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Limits {
+    /// 一条坑的正文上限
+    #[serde(default = "default_pit_max_chars")]
+    pub pit_max_chars: usize,
+    /// 一条坑的标题上限
+    #[serde(default = "default_pit_title_chars")]
+    pub pit_title_chars: usize,
+}
+
+fn default_pit_max_chars() -> usize {
+    300
+}
+
+fn default_pit_title_chars() -> usize {
+    60
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { pit_max_chars: default_pit_max_chars(), pit_title_chars: default_pit_title_chars() }
+    }
+}
+
+impl Limits {
+    pub fn sanitized(self) -> Self {
+        Self {
+            pit_max_chars: self.pit_max_chars.clamp(40, 5000),
+            pit_title_chars: self.pit_title_chars.clamp(10, 200),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,12 +77,16 @@ impl ProjectConfig {
                 created_at,
                 protocol_version: default_protocol_version(),
             },
+            limits: Limits::default(),
         }
     }
 
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)?;
-        Ok(toml::from_str(&raw)?)
+        let mut config: Self = toml::from_str(&raw)?;
+        // 手写的上限可能是 0 或者离谱的大数，收进合理区间再用
+        config.limits = config.limits.clone().sanitized();
+        Ok(config)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {

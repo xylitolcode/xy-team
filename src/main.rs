@@ -11,6 +11,8 @@ mod events;
 mod identity;
 mod idem;
 mod messages;
+mod milestones;
+mod pits;
 mod project;
 mod snapshot;
 mod tasks;
@@ -20,7 +22,7 @@ mod views;
 mod wait;
 
 use clap::Parser;
-use cli::{Cli, Command, DecisionCmd, EventCmd, Format, MsgCmd, TaskCmd, UpdateCmd};
+use cli::{Cli, Command, DecisionCmd, EventCmd, Format, MilestoneCmd, MsgCmd, PitCmd, TaskCmd, UpdateCmd};
 use config::PROTOCOL_VERSION;
 use error::{AppError, ErrorCode, Result};
 use rusqlite::{Connection, TransactionBehavior};
@@ -41,6 +43,181 @@ struct ProjectCtx {
     root: PathBuf,
     project_id: String,
     project_name: String,
+}
+
+// ---------------------------------------------------------------- 身份矩阵
+
+/// 命令对身份的三种要求。这张表是"哪些命令必须传身份"的唯一答案，
+/// 同时也是 `team access` 的输出源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdentityNeed {
+    /// 写账本，必须知道自己是谁
+    Required,
+    /// 有身份更好（能带上"我的"视角），没有也放行
+    Optional,
+    /// 跟身份无关：建立身份、纯读、本地文件操作
+    NotNeeded,
+}
+
+impl IdentityNeed {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Required => "required",
+            Self::Optional => "optional",
+            Self::NotNeeded => "not-needed",
+        }
+    }
+}
+
+/// 命令名 → 身份要求 → 一句说明。名字是 `team <命令>` 的写法
+const ACCESS_ROWS: &[(&str, IdentityNeed, &str)] = &[
+    ("init", IdentityNeed::NotNeeded, "建项目目录，还没有任何身份"),
+    ("join", IdentityNeed::NotNeeded, "生成身份本身，不能要求先有身份"),
+    ("whoami", IdentityNeed::Required, "就是问我是谁，得能解析出来"),
+    ("agents", IdentityNeed::NotNeeded, "看队友名单，公开"),
+    ("schema", IdentityNeed::NotNeeded, "看表结构，公开"),
+    ("access", IdentityNeed::NotNeeded, "就是这张表"),
+    ("render", IdentityNeed::NotNeeded, "重算人读文档，纯文件操作"),
+    ("export", IdentityNeed::NotNeeded, "导快照，只读"),
+    ("import", IdentityNeed::NotNeeded, "整体导入，人来兜底的操作"),
+    ("gc", IdentityNeed::NotNeeded, "清过期幂等键，不需要落在谁头上"),
+    ("update", IdentityNeed::NotNeeded, "换二进制，跟项目无关"),
+    ("claim", IdentityNeed::Required, "认领角色，要记在谁头上"),
+    ("inbox", IdentityNeed::Required, "收件箱是「我的」"),
+    ("next", IdentityNeed::Required, "建议按我的任务算"),
+    ("context", IdentityNeed::Required, "上下文按我的视角拼"),
+    ("wait", IdentityNeed::Required, "要写自己的事件游标"),
+    ("event.list", IdentityNeed::Optional, "有身份顺带给游标，没有也能读"),
+    ("msg.send", IdentityNeed::Required, "发件人必须有身份"),
+    ("msg.list", IdentityNeed::Required, "看「发给我的」"),
+    ("msg.reply", IdentityNeed::Required, "回复得署名"),
+    ("msg.ack", IdentityNeed::Required, "确认得署名"),
+    ("msg.resolve", IdentityNeed::Required, "标记解决得署名"),
+    ("task.create", IdentityNeed::Required, "建卡要留创建者"),
+    ("task.list", IdentityNeed::Optional, "看板公开；--mine / --participating 才要身份"),
+    ("task.show", IdentityNeed::Optional, "看单卡公开"),
+    ("task.tree", IdentityNeed::Optional, "看子树公开"),
+    ("task.deps", IdentityNeed::Optional, "看依赖公开"),
+    ("task.available", IdentityNeed::Required, "按我的角色筛"),
+    ("task.claim", IdentityNeed::Required, "认领写账本"),
+    ("task.assign", IdentityNeed::Required, "指派写账本"),
+    ("task.join", IdentityNeed::Required, "加入协作写账本"),
+    ("task.leave", IdentityNeed::Required, "退出协作写账本"),
+    ("task.start", IdentityNeed::Required, "推进状态写账本"),
+    ("task.block", IdentityNeed::Required, "推进状态写账本"),
+    ("task.submit", IdentityNeed::Required, "推进状态写账本"),
+    ("task.review", IdentityNeed::Required, "推进状态写账本"),
+    ("task.reject", IdentityNeed::Required, "推进状态写账本"),
+    ("task.complete", IdentityNeed::Required, "推进状态写账本"),
+    ("task.cancel", IdentityNeed::Required, "推进状态写账本"),
+    ("task.release", IdentityNeed::Required, "推进状态写账本"),
+    ("task.delete", IdentityNeed::Required, "删卡要留墓碑"),
+    ("task.depend", IdentityNeed::Required, "写依赖边"),
+    ("task.undepend", IdentityNeed::Required, "删依赖边"),
+    ("milestone.create", IdentityNeed::Required, "开里程碑要留创建者"),
+    ("milestone.list", IdentityNeed::Optional, "里程碑公开"),
+    ("milestone.show", IdentityNeed::Optional, "里程碑公开"),
+    ("milestone.lock", IdentityNeed::Required, "锁定是权限动作"),
+    ("milestone.unlock", IdentityNeed::Required, "解锁是权限动作"),
+    ("pit.add", IdentityNeed::Required, "坑要记在踩的人头上"),
+    ("pit.list", IdentityNeed::Optional, "坑全员可见，新来的也能看"),
+    ("pit.show", IdentityNeed::Optional, "坑全员可见"),
+    ("pit.resolve", IdentityNeed::Required, "填坑要署名"),
+    ("pit.reopen", IdentityNeed::Required, "重开要署名"),
+    ("decision.propose", IdentityNeed::Required, "提案要署名"),
+    ("decision.accept", IdentityNeed::Required, "定案要署名"),
+    ("decision.reject", IdentityNeed::Required, "否决要署名"),
+    ("decision.list", IdentityNeed::Optional, "决策公开"),
+    ("decision.export", IdentityNeed::Optional, "决策公开"),
+];
+
+/// 命令名，用来查表。粒度到子命令，因为 `task list` 不要身份、`task claim` 要
+fn identity_name(cmd: &Command) -> String {
+    match cmd {
+        Command::Init { .. } => "init".into(),
+        Command::Join { .. } => "join".into(),
+        Command::Claim { .. } => "claim".into(),
+        Command::Whoami => "whoami".into(),
+        Command::Agents => "agents".into(),
+        Command::Schema => "schema".into(),
+        Command::Access => "access".into(),
+        Command::Render { .. } => "render".into(),
+        Command::Export { .. } => "export".into(),
+        Command::Import { .. } => "import".into(),
+        Command::Gc { .. } => "gc".into(),
+        Command::Update { .. } => "update".into(),
+        Command::Inbox => "inbox".into(),
+        Command::Next => "next".into(),
+        Command::Context { .. } => "context".into(),
+        Command::Wait { .. } => "wait".into(),
+        Command::Event { .. } => "event.list".into(),
+        Command::Msg { cmd } => match cmd {
+            MsgCmd::Send { .. } => "msg.send",
+            MsgCmd::List { .. } => "msg.list",
+            MsgCmd::Reply { .. } => "msg.reply",
+            MsgCmd::Ack { .. } => "msg.ack",
+            MsgCmd::Resolve { .. } => "msg.resolve",
+        }
+        .into(),
+        Command::Task { cmd } => match cmd {
+            TaskCmd::Create { .. } => "task.create",
+            TaskCmd::List { .. } => "task.list",
+            TaskCmd::Show { .. } => "task.show",
+            TaskCmd::Tree { .. } => "task.tree",
+            TaskCmd::Deps { .. } => "task.deps",
+            TaskCmd::Available => "task.available",
+            TaskCmd::Claim { .. } => "task.claim",
+            TaskCmd::Assign { .. } => "task.assign",
+            TaskCmd::Join { .. } => "task.join",
+            TaskCmd::Leave { .. } => "task.leave",
+            TaskCmd::Start { .. } => "task.start",
+            TaskCmd::Block { .. } => "task.block",
+            TaskCmd::Submit { .. } => "task.submit",
+            TaskCmd::Review { .. } => "task.review",
+            TaskCmd::Reject { .. } => "task.reject",
+            TaskCmd::Complete { .. } => "task.complete",
+            TaskCmd::Cancel { .. } => "task.cancel",
+            TaskCmd::Release { .. } => "task.release",
+            TaskCmd::Delete { .. } => "task.delete",
+            TaskCmd::Depend { .. } => "task.depend",
+            TaskCmd::Undepend { .. } => "task.undepend",
+        }
+        .into(),
+        Command::Milestone { cmd } => match cmd {
+            MilestoneCmd::Create { .. } => "milestone.create",
+            MilestoneCmd::List { .. } => "milestone.list",
+            MilestoneCmd::Show { .. } => "milestone.show",
+            MilestoneCmd::Lock { .. } => "milestone.lock",
+            MilestoneCmd::Unlock { .. } => "milestone.unlock",
+        }
+        .into(),
+        Command::Pit { cmd } => match cmd {
+            PitCmd::Add { .. } => "pit.add",
+            PitCmd::List { .. } => "pit.list",
+            PitCmd::Show { .. } => "pit.show",
+            PitCmd::Resolve { .. } => "pit.resolve",
+            PitCmd::Reopen { .. } => "pit.reopen",
+        }
+        .into(),
+        Command::Decision { cmd } => match cmd {
+            DecisionCmd::Propose { .. } => "decision.propose",
+            DecisionCmd::Accept { .. } => "decision.accept",
+            DecisionCmd::Reject { .. } => "decision.reject",
+            DecisionCmd::List { .. } => "decision.list",
+            DecisionCmd::Export { .. } => "decision.export",
+        }
+        .into(),
+    }
+}
+
+/// 查表。查不到就当 Required——宁可多要一个身份，也不把写命令记到别人头上
+fn identity_need(cmd: &Command) -> IdentityNeed {
+    let name = identity_name(cmd);
+    ACCESS_ROWS
+        .iter()
+        .find(|(row, _, _)| *row == name)
+        .map(|(_, need, _)| *need)
+        .unwrap_or(IdentityNeed::Required)
 }
 
 fn main() {
@@ -126,6 +303,10 @@ fn is_mutating(cmd: &Command) -> bool {
                 | TaskCmd::Undepend { .. }
         ),
         Command::Msg { cmd } => !matches!(cmd, MsgCmd::List { .. }),
+        Command::Milestone { cmd } => {
+            !matches!(cmd, MilestoneCmd::List { .. } | MilestoneCmd::Show { .. })
+        }
+        Command::Pit { cmd } => !matches!(cmd, PitCmd::List { .. } | PitCmd::Show { .. }),
         Command::Decision { cmd } => {
             !matches!(cmd, DecisionCmd::List { .. } | DecisionCmd::Export { .. })
         }
@@ -137,12 +318,25 @@ fn is_mutating(cmd: &Command) -> bool {
 fn run_idempotent(cli: &Cli, label: &str, request_id: &str) -> Result<Report> {
     let ctx = project_ctx(cli)?;
     let db_path = project::db_path(&ctx.root);
-    let actor = {
+    // 幂等键按身份隔离。但 join / init 这类命令天生是"还没有身份"时才跑的，
+    // 在这里要身份就成了鸡生蛋：给它们一个匿名作用域，别拦
+    let scope = {
         let conn = open_db(&ctx)?;
-        authenticate(&conn, &ctx, cli)?
+        match auth::authenticate_optional(&conn, &ctx.project_id, cli.agent.as_deref())? {
+            Some(actor) => actor.id,
+            None => match identity_need(&cli.command) {
+                IdentityNeed::NotNeeded => "@anonymous".to_string(),
+                _ => {
+                    // 这里再跑一次完整校验，只为抛出带提示的标准错误
+                    return Err(auth::authenticate(&conn, &ctx.project_id, cli.agent.as_deref())
+                        .err()
+                        .unwrap_or_else(|| AppError::new(ErrorCode::AuthFailed, "未解析到身份")));
+                }
+            },
+        }
     };
 
-    if let Some(cached) = idem::reserve(&db_path, &actor.id, request_id, label)? {
+    if let Some(cached) = idem::reserve(&db_path, &scope, request_id, label)? {
         let mut data = cached;
         if let Some(map) = data.as_object_mut() {
             map.insert("replayed".to_string(), json!(true));
@@ -156,9 +350,9 @@ fn run_idempotent(cli: &Cli, label: &str, request_id: &str) -> Result<Report> {
 
     let outcome = dispatch(cli);
     match &outcome {
-        Ok(report) => idem::complete(&db_path, &actor.id, request_id, &report.data)?,
+        Ok(report) => idem::complete(&db_path, &scope, request_id, &report.data)?,
         // 失败不占用 request-id，允许原样重试
-        Err(_) => idem::abandon(&db_path, &actor.id, request_id)?,
+        Err(_) => idem::abandon(&db_path, &scope, request_id)?,
     }
     outcome
 }
@@ -185,10 +379,24 @@ fn write_label(cmd: &Command) -> Option<&'static str> {
             TaskCmd::Release { .. } => "task.release",
             TaskCmd::Depend { .. } => "task.depend",
             TaskCmd::Undepend { .. } => "task.undepend",
-            TaskCmd::List { .. } | TaskCmd::Available | TaskCmd::Deps { .. } | TaskCmd::Show { .. } => {
-                return None
-            }
+            TaskCmd::List { .. }
+            | TaskCmd::Available
+            | TaskCmd::Deps { .. }
+            | TaskCmd::Show { .. }
+            | TaskCmd::Tree { .. } => return None,
         }),
+        Command::Milestone { cmd } => match cmd {
+            MilestoneCmd::Create { .. } => Some("milestone.create"),
+            MilestoneCmd::Lock { .. } => Some("milestone.lock"),
+            MilestoneCmd::Unlock { .. } => Some("milestone.unlock"),
+            MilestoneCmd::List { .. } | MilestoneCmd::Show { .. } => None,
+        },
+        Command::Pit { cmd } => match cmd {
+            PitCmd::Add { .. } => Some("pit.add"),
+            PitCmd::Resolve { .. } => Some("pit.resolve"),
+            PitCmd::Reopen { .. } => Some("pit.reopen"),
+            PitCmd::List { .. } | PitCmd::Show { .. } => None,
+        },
         Command::Msg { cmd } => match cmd {
             MsgCmd::Send { .. } => Some("msg.send"),
             MsgCmd::Reply { .. } => Some("msg.reply"),
@@ -217,8 +425,11 @@ fn dispatch(cli: &Cli) -> Result<Report> {
         Command::Whoami => cmd_whoami(cli),
         Command::Agents => cmd_agents(cli),
         Command::Schema => cmd_schema(cli),
+        Command::Access => cmd_access(),
         Command::Render { check, tasks_only } => cmd_render(cli, *check, *tasks_only),
         Command::Task { cmd } => cmd_task(cli, cmd),
+        Command::Milestone { cmd } => cmd_milestone(cli, cmd),
+        Command::Pit { cmd } => cmd_pit(cli, cmd),
         Command::Msg { cmd } => cmd_msg(cli, cmd),
         Command::Event { cmd } => cmd_event(cli, cmd),
         Command::Inbox => cmd_inbox(cli),
@@ -252,7 +463,9 @@ fn project_ctx(cli: &Cli) -> Result<ProjectCtx> {
 }
 
 fn open_db(ctx: &ProjectCtx) -> Result<Connection> {
-    db::open(&project::db_path(&ctx.root))
+    // 换了新二进制、库还是旧版本时也要能跑：读命令同样会走到这儿，
+    // 顺手补一次迁移（幂等，已经最新时只多一次 pragma 读）
+    db::open_migrated(&project::db_path(&ctx.root))
 }
 
 fn authenticate(conn: &Connection, ctx: &ProjectCtx, cli: &Cli) -> Result<agents::Agent> {
@@ -533,6 +746,43 @@ fn cmd_schema(cli: &Cli) -> Result<Report> {
     Ok(Report { text: text.trim_end().to_string(), data })
 }
 
+// ---------------------------------------------------------------- access
+
+/// 纯粹把身份矩阵打出来：哪条命令必须有身份，哪条不用。
+fn cmd_access() -> Result<Report> {
+    let mut text = String::new();
+    for (label, need) in [
+        ("必须", IdentityNeed::Required),
+        ("可选", IdentityNeed::Optional),
+        ("不需要", IdentityNeed::NotNeeded),
+    ] {
+        let rows: Vec<&(&str, IdentityNeed, &str)> =
+            ACCESS_ROWS.iter().filter(|(_, n, _)| *n == need).collect();
+        text.push_str(&format!("{label}身份（{}）\n", rows.len()));
+        for (name, _, note) in rows {
+            text.push_str(&format!("  team {:<18} {}\n", name, note));
+        }
+        text.push('\n');
+    }
+    text.push_str(
+        "记法：required 缺了身份直接报 AUTH_FAILED；optional 有身份就顺手带上「我的」视角；\n\
+         not-needed 压根不看身份——join / init 走这里，所以不存在「先有身份才能建身份」。",
+    );
+
+    let data = json!({
+        "commands": ACCESS_ROWS
+            .iter()
+            .map(|(name, need, note)| json!({
+                "command": format!("team {name}"),
+                "identity": need.as_str(),
+                "note": note,
+            }))
+            .collect::<Vec<_>>(),
+    });
+
+    Ok(Report { text: text.trim_end().to_string(), data })
+}
+
 // ---------------------------------------------------------------- render
 
 fn cmd_render(cli: &Cli, check: bool, tasks_only: bool) -> Result<Report> {
@@ -582,20 +832,30 @@ fn cmd_task(cli: &Cli, cmd: &TaskCmd) -> Result<Report> {
     let identity = auth::authenticate_optional(&conn, &ctx.project_id, cli.agent.as_deref())?;
 
     match cmd {
-        TaskCmd::Create { title, role, priority, description, acceptance } => {
+        TaskCmd::Create { title, role, priority, description, acceptance, parent, milestone, review_mode } => {
             let actor = auth::require_identity(&identity, &ctx.project_id)?;
             let task = tasks::create(
                 &mut conn,
                 actor,
-                title,
-                role.as_deref(),
-                priority,
-                description,
-                acceptance,
+                &tasks::NewTask {
+                    title,
+                    role: role.as_deref(),
+                    priority,
+                    description,
+                    acceptance,
+                    parent: parent.as_deref(),
+                    milestone: milestone.as_deref(),
+                    review_mode,
+                },
             )?;
-            Ok(single_task_report(format!("已创建 {}", task.code), &task))
+            let lead = match (&task.parent_code, &task.milestone_code) {
+                (Some(parent), _) => format!("已创建 {} · {} 的子任务", task.code, parent),
+                (None, Some(ms)) => format!("已创建 {} · 归入 {ms}", task.code),
+                (None, None) => format!("已创建 {}", task.code),
+            };
+            Ok(single_task_report(lead, &task))
         }
-        TaskCmd::List { status, mine, participating, role } => {
+        TaskCmd::List { status, mine, participating, role, milestone } => {
             if *participating {
                 let actor = auth::require_identity(&identity, &ctx.project_id)?;
                 let items = tasks::participating(&conn, actor)?;
@@ -606,9 +866,17 @@ fn cmd_task(cli: &Cli, cmd: &TaskCmd) -> Result<Report> {
             } else {
                 None
             };
-            let items =
+            let mut items =
                 tasks::list(&conn, status.as_deref(), assignee.as_deref(), role.as_deref())?;
+            if let Some(reference) = milestone {
+                let ms = milestones::get(&conn, reference)?;
+                items.retain(|t| t.milestone_id.as_deref() == Some(ms.id.as_str()));
+            }
             Ok(task_list_report(&items))
+        }
+        TaskCmd::Tree { task } => {
+            let root = tasks::get(&conn, task)?;
+            task_tree_report(&conn, &root)
         }
         TaskCmd::Available => {
             let actor = auth::require_identity(&identity, &ctx.project_id)?;
@@ -761,8 +1029,25 @@ fn task_line(task: &Task) -> String {
         let names: Vec<String> = task.participants.iter().map(|p| p.display()).collect();
         format!("  ⊕{}", names.join(","))
     };
+    // 归属与分叉：挂在谁下面、归哪个里程碑、拆了几个子任务、审不审
+    let tree = match (&task.parent_code, &task.milestone_code) {
+        (Some(parent), Some(ms)) => format!("  ↳{parent} #{ms}"),
+        (Some(parent), None) => format!("  ↳{parent}"),
+        (None, Some(ms)) => format!("  #{ms}"),
+        (None, None) => String::new(),
+    };
+    let kids = if task.subtask_total == 0 {
+        String::new()
+    } else {
+        format!("  ⊟{}/{}", task.subtask_total - task.subtask_open, task.subtask_total)
+    };
+    let review = match task.review_mode.as_str() {
+        "self" => "  ✍自审".to_string(),
+        "auto" => "  ⚡直过".to_string(),
+        _ => String::new(),
+    };
     format!(
-        "{}{}{}{}{}{}{}{}",
+        "{}{}{}{}{}{}{}{}{}{}",
         util::pad_to(&task.code, 10),
         util::pad_to(&status, 16),
         util::pad_to(&task.priority, 8),
@@ -770,8 +1055,57 @@ fn task_line(task: &Task) -> String {
         util::pad_to(&task.assignee_display(), 20),
         task.title,
         crew,
-        reason
+        tree,
+        kids,
+        review + &reason
     )
+}
+
+/// 子树：父任务在上，子任务缩进挂在下面，能一眼看出"还差哪几块"
+fn task_tree_report(conn: &rusqlite::Connection, root: &Task) -> Result<Report> {
+    let mut lines = vec![task_line(root)];
+    let mut flat: Vec<Value> = vec![json!(root)];
+    let mut open_total = 0i64;
+    let mut total = 0i64;
+
+    fn walk(
+        conn: &rusqlite::Connection,
+        parent_id: &str,
+        depth: usize,
+        lines: &mut Vec<String>,
+        flat: &mut Vec<Value>,
+        open_total: &mut i64,
+        total: &mut i64,
+    ) -> Result<()> {
+        for child in tasks::subtasks(conn, parent_id)? {
+            *total += 1;
+            if !matches!(child.status.as_str(), "completed" | "cancelled") {
+                *open_total += 1;
+            }
+            lines.push(format!(
+                "{}{}",
+                "  ".repeat(depth),
+                task_line(&child)
+            ));
+            flat.push(json!(child));
+            if depth < 8 {
+                walk(conn, &child.id, depth + 1, lines, flat, open_total, total)?;
+            }
+        }
+        Ok(())
+    }
+
+    walk(conn, &root.id, 1, &mut lines, &mut flat, &mut open_total, &mut total)?;
+
+    let head = if total == 0 {
+        format!("{} 没有子任务", root.code)
+    } else {
+        format!("{} · 子任务 {total} 个，未收尾 {open_total} 个", root.code)
+    };
+    Ok(Report {
+        text: format!("{head}\n{}", lines.join("\n")),
+        data: json!({ "task": root, "tree": flat, "subtasks": total, "open_subtasks": open_total }),
+    })
 }
 
 fn status_label(status: &str) -> (&'static str, &'static str) {
@@ -805,6 +1139,19 @@ fn task_show_report(conn: &rusqlite::Connection, task: &Task) -> Report {
         task.role.clone().unwrap_or_else(|| "不限".into()),
         task.assignee_display()
     ));
+    text.push_str(&format!(
+        "审核 {} · 归属 {} · 父任务 {}\n",
+        match task.review_mode.as_str() {
+            "self" => "自己验收（独立任务）",
+            "auto" => "提交即完成",
+            _ => "他人验收",
+        },
+        task.milestone_code.clone().unwrap_or_else(|| "无里程碑".into()),
+        task.parent_code.clone().unwrap_or_else(|| "无（顶层任务）".into())
+    ));
+    if let Some(name) = &task.completed_by_name {
+        text.push_str(&format!("收尾人 {name}\n"));
+    }
     if !task.description.trim().is_empty() {
         text.push_str(&format!("\n{}\n", task.description.trim()));
     }
@@ -839,6 +1186,20 @@ fn task_show_report(conn: &rusqlite::Connection, task: &Task) -> Report {
                 text.push_str(&format!(
                     "  - {} [{}] {} ({})\n",
                     d.depends_on_code, d.dependency_type, d.depends_on_title, d.depends_on_status
+                ));
+            }
+        }
+    }
+
+    if let Ok(children) = tasks::subtasks(conn, &task.id) {
+        if !children.is_empty() {
+            text.push_str(&format!("\n子任务 {} 个:\n", children.len()));
+            for child in &children {
+                text.push_str(&format!(
+                    "  - {} [{}] {}\n",
+                    child.code,
+                    status_label(&child.status).1,
+                    child.title
                 ));
             }
         }
@@ -884,13 +1245,261 @@ fn task_list_report(items: &[Task]) -> Report {
     Report { text, data: json!({ "tasks": items }) }
 }
 
+// ---------------------------------------------------------------- milestones
+
+fn milestone_line(m: &milestones::Milestone) -> String {
+    let lock = if m.is_locked() { "🔒 已锁定" } else { "🔓 开放" };
+    let due = m
+        .due_at
+        .map(|ts| util::fmt_utc(ts).replace(" 00:00 UTC", ""))
+        .unwrap_or_else(|| "—".to_string());
+    format!(
+        "{}  {}  {}  {}  {}  {}",
+        util::pad_to(&m.code, 8),
+        util::pad_to(lock, 14),
+        util::pad_to(&format!("{}/{}", m.task_done, m.task_total), 10),
+        util::pad_to(&due, 14),
+        util::pad_to(&m.created_by_name.clone().unwrap_or_else(|| "-".into()), 16),
+        m.title
+    )
+}
+
+fn cmd_milestone(cli: &Cli, cmd: &MilestoneCmd) -> Result<Report> {
+    let ctx = project_ctx(cli)?;
+    let mut conn = open_db(&ctx)?;
+    let identity = auth::authenticate_optional(&conn, &ctx.project_id, cli.agent.as_deref())?;
+
+    match cmd {
+        MilestoneCmd::Create { title, description, due } => {
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let due_at = match due {
+                Some(raw) => Some(util::parse_date(raw).ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::Usage,
+                        format!("截止日期看不懂：{raw}（写成 2026-12-31，或直接给 Unix 秒）"),
+                    )
+                })?),
+                None => None,
+            };
+            let m = milestones::create(&mut conn, actor, title, description, due_at)?;
+            Ok(Report {
+                text: format!("已开里程碑 {}\n{}", m.code, milestone_line(&m)),
+                data: json!({ "milestone": m }),
+            })
+        }
+        MilestoneCmd::List { status } => {
+            let items = milestones::list(&conn, status.as_deref())?;
+            if items.is_empty() {
+                return Ok(Report {
+                    text: "（没有里程碑）。要防止任务无限拆下去，就先开一个：team milestone create \"标题\""
+                        .to_string(),
+                    data: json!({ "milestones": [] }),
+                });
+            }
+            let body = items.iter().map(milestone_line).collect::<Vec<_>>().join("\n");
+            let header = format!(
+                "{}  {}  {}  {}  {}  {}",
+                util::pad_to("里程碑", 8),
+                util::pad_to("状态", 14),
+                util::pad_to("完成/任务", 10),
+                util::pad_to("截止", 14),
+                util::pad_to("创建者", 16),
+                "标题"
+            );
+            Ok(Report {
+                text: format!("{header}\n{body}"),
+                data: json!({ "milestones": items }),
+            })
+        }
+        MilestoneCmd::Show { milestone } => {
+            let m = milestones::get(&conn, milestone)?;
+            let mut text = format!("{}  {}\n", m.code, m.title);
+            text.push_str(&format!(
+                "状态 {} · 完成 {}/{} · 截止 {} · 创建者 {}\n",
+                if m.is_locked() { "已锁定" } else { "开放" },
+                m.task_done,
+                m.task_total,
+                m.due_at.map(util::fmt_utc).unwrap_or_else(|| "—".into()),
+                m.created_by_name.clone().unwrap_or_else(|| "-".into())
+            ));
+            if let Some(name) = &m.locked_by_name {
+                text.push_str(&format!(
+                    "锁定人 {name} · {}\n",
+                    m.locked_at.map(util::ago).unwrap_or_else(|| "—".into())
+                ));
+            }
+            if !m.description.trim().is_empty() {
+                text.push_str(&format!("\n{}\n", m.description.trim()));
+            }
+
+            let items: Vec<Task> = tasks::list(&conn, None, None, None)?
+                .into_iter()
+                .filter(|t| t.milestone_id.as_deref() == Some(m.id.as_str()))
+                .collect();
+            if items.is_empty() {
+                text.push_str("\n任务: 暂无\n");
+            } else {
+                text.push_str(&format!("\n任务 {} 个:\n", items.len()));
+                for task in &items {
+                    text.push_str(&format!("  {}\n", task_line(task)));
+                }
+            }
+            if m.is_locked() {
+                text.push_str("\n> 已锁定：这个范围内不再接受新任务与新子任务。要解锁请 team milestone unlock\n");
+            }
+            Ok(Report { text: text.trim_end().to_string(), data: json!({ "milestone": m, "tasks": items }) })
+        }
+        MilestoneCmd::Lock { milestone, reason } => {
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let m = milestones::set_locked(&mut conn, actor, milestone, true, reason.as_deref())?;
+            Ok(Report {
+                text: format!(
+                    "🔒 {} 已锁定 · 完成 {}/{} · 这个范围不再接受新任务与新子任务\n{}",
+                    m.code,
+                    m.task_done,
+                    m.task_total,
+                    milestone_line(&m)
+                ),
+                data: json!({ "milestone": m }),
+            })
+        }
+        MilestoneCmd::Unlock { milestone } => {
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let m = milestones::set_locked(&mut conn, actor, milestone, false, None)?;
+            Ok(Report {
+                text: format!("🔓 {} 已解锁，可以继续加任务\n{}", m.code, milestone_line(&m)),
+                data: json!({ "milestone": m }),
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------- pits
+
+fn pit_line(p: &pits::Pit, limit: usize) -> String {
+    let status = if p.status == "open" { "🕳 未填" } else { "✅ 已填" };
+    let task = p.task_code.clone().unwrap_or_else(|| "-".to_string());
+    let author = p.created_by_name.clone().unwrap_or_else(|| "-".to_string());
+    format!(
+        "{}  {}  {}  {}  {}  {}",
+        util::pad_to(&p.code, 8),
+        util::pad_to(status, 8),
+        util::pad_to(&task, 10),
+        util::pad_to(&author, 14),
+        util::pad_to(&format!("{}/{}", p.body_chars(), limit), 9),
+        p.title
+    )
+}
+
+fn cmd_pit(cli: &Cli, cmd: &PitCmd) -> Result<Report> {
+    let ctx = project_ctx(cli)?;
+    let mut conn = open_db(&ctx)?;
+    let limits = project::load_config(&ctx.root)?.limits;
+    let identity = auth::authenticate_optional(&conn, &ctx.project_id, cli.agent.as_deref())?;
+
+    match cmd {
+        PitCmd::Add { title, body, task, tags } => {
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let body = read_body(body.as_deref(), "坑的正文")?;
+            let tags: Vec<String> = tags
+                .as_deref()
+                .map(|raw| {
+                    raw.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let pit = pits::add(
+                &mut conn,
+                actor,
+                title,
+                &body,
+                &tags,
+                task.as_deref(),
+                &limits,
+            )?;
+            Ok(Report {
+                text: format!(
+                    "已记下 {}（{} 字，上限 {}）\n{}",
+                    pit.code,
+                    pit.body_chars(),
+                    limits.pit_max_chars,
+                    pit_line(&pit, limits.pit_max_chars)
+                ),
+                data: json!({ "pit": pit, "limit": limits.pit_max_chars }),
+            })
+        }
+        PitCmd::List { status, search } => {
+            let items = pits::list(&conn, status.as_deref(), search.as_deref())?;
+            if items.is_empty() {
+                return Ok(Report {
+                    text: "（坑板是空的）踩了坑就记一条：team pit add \"一句话说清\" --body \"现象 + 绕法\""
+                        .to_string(),
+                    data: json!({ "pits": [] }),
+                });
+            }
+            let body = items
+                .iter()
+                .map(|p| pit_line(p, limits.pit_max_chars))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Ok(Report {
+                text: format!("坑 {} 条（每条正文上限 {} 字）\n{body}", items.len(), limits.pit_max_chars),
+                data: json!({ "pits": items }),
+            })
+        }
+        PitCmd::Show { pit } => {
+            let p = pits::get(&conn, pit)?;
+            let mut text = format!("{}  {}\n", p.code, p.title);
+            text.push_str(&format!(
+                "状态 {} · 作者 {} · 记于 {} · {} 字\n",
+                if p.status == "open" { "未填" } else { "已填" },
+                p.created_by_name.clone().unwrap_or_else(|| "-".into()),
+                util::ago(p.created_at),
+                p.body_chars()
+            ));
+            if let Some(code) = &p.task_code {
+                text.push_str(&format!("关联任务 {code}\n"));
+            }
+            if !p.tags.is_empty() {
+                text.push_str(&format!("标签 {}\n", p.tags.join(", ")));
+            }
+            text.push_str(&format!("\n{}\n", p.body));
+            if let Some(name) = &p.resolved_by_name {
+                text.push_str(&format!(
+                    "\n填坑人 {name} · {}\n",
+                    p.resolved_at.map(util::ago).unwrap_or_else(|| "—".into())
+                ));
+            }
+            Ok(Report { text: text.trim_end().to_string(), data: json!({ "pit": p }) })
+        }
+        PitCmd::Resolve { pit } => {
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let p = pits::resolve(&mut conn, actor, pit)?;
+            Ok(Report {
+                text: format!("✅ {} 已标记填坑\n{}", p.code, pit_line(&p, limits.pit_max_chars)),
+                data: json!({ "pit": p }),
+            })
+        }
+        PitCmd::Reopen { pit } => {
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let p = pits::reopen(&mut conn, actor, pit)?;
+            Ok(Report {
+                text: format!("🕳 {} 又打开了\n{}", p.code, pit_line(&p, limits.pit_max_chars)),
+                data: json!({ "pit": p }),
+            })
+        }
+    }
+}
+
 // ---------------------------------------------------------------- gc
 
 fn cmd_gc(cli: &Cli, idempotency_days: i64) -> Result<Report> {
     let ctx = project_ctx(cli)?;
     let conn = open_db(&ctx)?;
-    let actor = authenticate(&conn, &ctx, cli)?;
-    let _ = &actor;
+    // 清幂等键是家政活儿，不落在谁头上；有身份也不影响结果
+    let _ = auth::authenticate_optional(&conn, &ctx.project_id, cli.agent.as_deref())?;
 
     let removed = idem::purge(&conn, idempotency_days * 86_400)?;
     let left: i64 =
@@ -984,7 +1593,7 @@ fn cmd_import(cli: &Cli, input: &std::path::Path, mode: &str, force: bool) -> Re
         AppError::new(ErrorCode::SnapshotInvalid, format!("快照不是合法 JSON: {e}"))
     })?;
 
-    let mut conn = db::open(&project::db_path(&root))?;
+    let mut conn = db::open_migrated(&project::db_path(&root))?;
     let report = snapshot::import(
         &mut conn,
         &snapshot,
@@ -1078,6 +1687,18 @@ fn cmd_inbox(cli: &Cli) -> Result<Report> {
         text.push_str("  （无）\n");
     }
 
+    if !boxed.open_pits.is_empty() {
+        text.push_str(&format!("\n未填的坑 {}\n", boxed.open_pits.len()));
+        for pit in &boxed.open_pits {
+            text.push_str(&format!(
+                "  {} · {} · {} 字\n",
+                pit.code,
+                pit.title,
+                pit.body_chars()
+            ));
+        }
+    }
+
     Ok(Report {
         text: text.trim_end().to_string(),
         data: json!({
@@ -1087,6 +1708,7 @@ fn cmd_inbox(cli: &Cli) -> Result<Report> {
             "blocked": boxed.blocked,
             "notifications": boxed.notifications,
             "recent_events": boxed.recent_events,
+            "open_pits": boxed.open_pits,
         }),
     })
 }
@@ -1147,13 +1769,15 @@ fn decision_line(d: &decisions::Decision) -> String {
 fn cmd_decision(cli: &Cli, cmd: &DecisionCmd) -> Result<Report> {
     let ctx = project_ctx(cli)?;
     let mut conn = open_db(&ctx)?;
-    let actor = authenticate(&conn, &ctx, cli)?;
+    // 看决策不需要身份，提/定/否才需要
+    let identity = auth::authenticate_optional(&conn, &ctx.project_id, cli.agent.as_deref())?;
 
     match cmd {
         DecisionCmd::Propose { title, scope, body, supersedes } => {
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
             let d = decisions::propose(
                 &mut conn,
-                &actor,
+                actor,
                 title,
                 scope,
                 body,
@@ -1165,14 +1789,16 @@ fn cmd_decision(cli: &Cli, cmd: &DecisionCmd) -> Result<Report> {
             })
         }
         DecisionCmd::Accept { decision } => {
-            let d = decisions::accept(&mut conn, &actor, decision)?;
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let d = decisions::accept(&mut conn, actor, decision)?;
             Ok(Report {
                 text: format!("已定案\n{}", decision_line(&d)),
                 data: json!({ "decision": d }),
             })
         }
         DecisionCmd::Reject { decision } => {
-            let d = decisions::reject(&mut conn, &actor, decision)?;
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let d = decisions::reject(&mut conn, actor, decision)?;
             Ok(Report {
                 text: format!("已否决\n{}", decision_line(&d)),
                 data: json!({ "decision": d }),
@@ -1196,10 +1822,10 @@ fn cmd_decision(cli: &Cli, cmd: &DecisionCmd) -> Result<Report> {
 
 // ---------------------------------------------------------------- messages
 
-fn read_body(body: Option<&str>) -> Result<String> {
+fn read_body(body: Option<&str>, what: &str) -> Result<String> {
     match body {
         Some(text) if !text.trim().is_empty() => Ok(text.trim().to_string()),
-        Some(_) => Err(AppError::new(ErrorCode::Usage, "消息正文不能为空")),
+        Some(_) => Err(AppError::new(ErrorCode::Usage, format!("{what}不能为空"))),
         None => {
             use std::io::Read;
             let mut buf = String::new();
@@ -1207,7 +1833,7 @@ fn read_body(body: Option<&str>) -> Result<String> {
             if buf.trim().is_empty() {
                 return Err(AppError::new(
                     ErrorCode::Usage,
-                    "正文为空：用 --body \"...\" 或通过 stdin 传入",
+                    format!("{what}为空：用 --body \"...\" 或通过 stdin 传入"),
                 ));
             }
             Ok(buf.trim().to_string())
@@ -1240,7 +1866,7 @@ fn cmd_msg(cli: &Cli, cmd: &MsgCmd) -> Result<Report> {
 
     match cmd {
         MsgCmd::Send { to, msg_type, task, subject, body } => {
-            let body = read_body(body.as_deref())?;
+            let body = read_body(body.as_deref(), "消息正文")?;
             let msg = messages::send(
                 &mut conn,
                 &actor,
@@ -1262,7 +1888,7 @@ fn cmd_msg(cli: &Cli, cmd: &MsgCmd) -> Result<Report> {
             Ok(Report { text, data: json!({ "messages": items }) })
         }
         MsgCmd::Reply { msg, body } => {
-            let body = read_body(body.as_deref())?;
+            let body = read_body(body.as_deref(), "消息正文")?;
             let reply = messages::reply(&mut conn, &actor, msg, &body)?;
             Ok(message_report(format!("已回复 {}", msg), &reply))
         }
@@ -1301,8 +1927,12 @@ fn parse_duration(raw: &str) -> Result<std::time::Duration> {
 fn cmd_event(cli: &Cli, cmd: &EventCmd) -> Result<Report> {
     let ctx = project_ctx(cli)?;
     let conn = open_db(&ctx)?;
-    let actor = authenticate(&conn, &ctx, cli)?;
-    let cursor = wait::read_cursor(&conn, &actor.id)?;
+    // 事件流是公开档案：有身份就顺带给游标，没有也能读
+    let identity = auth::authenticate_optional(&conn, &ctx.project_id, cli.agent.as_deref())?;
+    let cursor = match &identity {
+        Some(actor) => wait::read_cursor(&conn, &actor.id)?,
+        None => 0,
+    };
 
     match cmd {
         EventCmd::List { since, event_type, limit } => {
@@ -1314,8 +1944,12 @@ fn cmd_event(cli: &Cli, cmd: &EventCmd) -> Result<Report> {
                 });
             }
             let text = items.iter().map(wait::event_line).collect::<Vec<_>>().join("\n");
+            let tail = match &identity {
+                Some(_) => format!("\n\n我的游标: #{cursor}"),
+                None => "\n\n（未带身份，不给游标）".to_string(),
+            };
             Ok(Report {
-                text: format!("{text}\n\n我的游标: #{cursor}"),
+                text: format!("{text}{tail}"),
                 data: json!({"events": items, "cursor": cursor}),
             })
         }

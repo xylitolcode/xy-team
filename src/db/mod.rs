@@ -15,6 +15,18 @@ pub fn open(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// 打开并保证 schema 是最新的。
+///
+/// 换了新二进制、库还是旧版本时，连"只读"命令（render / task list）也会缺表，
+/// 所以凡是要读业务表的连接都走这里：迁移幂等，已经最新时只多一次 pragma 读。
+pub fn open_migrated(path: &Path) -> Result<Connection> {
+    let mut conn = open(path)?;
+    if migrate::current_version(&conn)? < migrate::latest_version() {
+        migrate::migrate(&mut conn)?;
+    }
+    Ok(conn)
+}
+
 /// 只读连接。wait 每轮轮询都用新的短连接，避免长连接持有读事务
 pub fn open_readonly(path: &Path) -> Result<Connection> {
     use rusqlite::OpenFlags;

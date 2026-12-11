@@ -69,3 +69,46 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
+
+/// civil_from_days 的反函数：Howard Hinnant 的 days_from_civil
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// 日期输入：`2026-12-31` 或 Unix 秒。统一折算成 UTC 当天 00:00 的秒
+pub fn parse_date(text: &str) -> Option<i64> {
+    let trimmed = text.trim();
+    if let Ok(secs) = trimmed.parse::<i64>() {
+        return Some(secs);
+    }
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let year: i64 = parts[0].parse().ok()?;
+    let month: u32 = parts[1].parse().ok()?;
+    let day: u32 = parts[2].parse().ok()?;
+    if year < 1970 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86_400)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn date_round_trips_through_civil_conversion() {
+        assert_eq!(super::parse_date("1970-01-01"), Some(0));
+        let ts = super::parse_date("2026-12-11").unwrap();
+        assert_eq!(super::fmt_utc(ts), "2026-12-11 00:00 UTC");
+        assert_eq!(super::parse_date(&ts.to_string()), Some(ts));
+        assert_eq!(super::parse_date("2026-13-01"), None);
+        assert_eq!(super::parse_date("不是日期"), None);
+    }
+}

@@ -9,11 +9,18 @@ use serde_json::json;
 
 pub const PRIORITIES: &[&str] = &["low", "normal", "high", "urgent"];
 
+/// 审核方式：
+/// - `cross`：默认，提交后得别人（创建者 / reviewer / human / lead）验收
+/// - `self`：独立任务，谁干的谁自己验收，不再麻烦人类当传话筒
+/// - `auto`：提交即完成，流水线活或改动极小的活用它
+pub const REVIEW_MODES: &[&str] = &["cross", "self", "auto"];
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Task {
     pub id: String,
     pub code: String,
     pub parent_id: Option<String>,
+    pub parent_code: Option<String>,
     pub title: String,
     pub description: String,
     pub role: Option<String>,
@@ -24,11 +31,19 @@ pub struct Task {
     pub status: String,
     pub acceptance_criteria: Vec<String>,
     pub block_reason: Option<String>,
+    pub milestone_id: Option<String>,
+    pub milestone_code: Option<String>,
+    pub review_mode: String,
+    pub completed_by: Option<String>,
+    pub completed_by_name: Option<String>,
     pub created_by: String,
     pub created_at: i64,
     pub updated_at: i64,
     pub submitted_at: Option<i64>,
     pub completed_at: Option<i64>,
+    /// 直接子任务总数 / 其中还没收尾的数量
+    pub subtask_total: i64,
+    pub subtask_open: i64,
     /// 负责人之外主动加入的协作方
     pub participants: Vec<Participant>,
 }
@@ -62,7 +77,15 @@ const COLS: &str = "t.id, t.code, t.parent_id, t.title, t.description, t.role, t
                     t.priority, t.status, t.acceptance_criteria, t.block_reason, t.created_by,
                     t.created_at, t.updated_at, t.submitted_at, t.completed_at,
                     (SELECT name FROM agents WHERE agents.id = t.assignee) AS assignee_name,
-                    (SELECT platform FROM agents WHERE agents.id = t.assignee) AS assignee_platform";
+                    (SELECT platform FROM agents WHERE agents.id = t.assignee) AS assignee_platform,
+                    (SELECT code FROM tasks p WHERE p.id = t.parent_id) AS parent_code,
+                    t.milestone_id,
+                    (SELECT code FROM milestones WHERE milestones.id = t.milestone_id) AS milestone_code,
+                    t.review_mode, t.completed_by,
+                    (SELECT name FROM agents WHERE agents.id = t.completed_by) AS completed_by_name,
+                    (SELECT COUNT(*) FROM tasks c WHERE c.parent_id = t.id) AS subtask_total,
+                    (SELECT COUNT(*) FROM tasks c WHERE c.parent_id = t.id
+                       AND c.status NOT IN ('completed', 'cancelled')) AS subtask_open";
 
 fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
     let criteria: String = row.get(9)?;
@@ -70,6 +93,7 @@ fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         id: row.get(0)?,
         code: row.get(1)?,
         parent_id: row.get(2)?,
+        parent_code: row.get(18)?,
         title: row.get(3)?,
         description: row.get(4)?,
         role: row.get(5)?,
@@ -80,11 +104,18 @@ fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         status: row.get(8)?,
         acceptance_criteria: serde_json::from_str(&criteria).unwrap_or_default(),
         block_reason: row.get(10)?,
+        milestone_id: row.get(19)?,
+        milestone_code: row.get(20)?,
+        review_mode: row.get(21)?,
+        completed_by: row.get(22)?,
+        completed_by_name: row.get(23)?,
         created_by: row.get(11)?,
         created_at: row.get(12)?,
         updated_at: row.get(13)?,
         submitted_at: row.get(14)?,
         completed_at: row.get(15)?,
+        subtask_total: row.get(24)?,
+        subtask_open: row.get(25)?,
         participants: Vec::new(),
     })
 }
@@ -239,31 +270,89 @@ fn validate_priority(priority: &str) -> Result<()> {
     }
 }
 
-pub fn create(
-    conn: &mut Connection,
-    actor: &Agent,
-    title: &str,
-    role: Option<&str>,
-    priority: &str,
-    description: &str,
-    acceptance: &[String],
-) -> Result<Task> {
-    if title.trim().is_empty() {
+/// 建任务需要的全部输入。参数一多就用结构体，免得调用点靠位置猜意思
+pub struct NewTask<'a> {
+    pub title: &'a str,
+    pub role: Option<&'a str>,
+    pub priority: &'a str,
+    pub description: &'a str,
+    pub acceptance: &'a [String],
+    /// 挂在哪条任务下：有它就是子任务
+    pub parent: Option<&'a str>,
+    /// 归属里程碑：不给就跟着父任务走
+    pub milestone: Option<&'a str>,
+    /// cross / self / auto
+    pub review_mode: &'a str,
+}
+
+pub fn create(conn: &mut Connection, actor: &Agent, new: &NewTask<'_>) -> Result<Task> {
+    if new.title.trim().is_empty() {
         return Err(AppError::new(ErrorCode::Usage, "任务标题不能为空"));
     }
-    validate_priority(priority)?;
+    validate_priority(new.priority)?;
+    if !REVIEW_MODES.contains(&new.review_mode) {
+        return Err(AppError::new(
+            ErrorCode::Usage,
+            format!("审核方式必须是 {} 之一，收到 {}", REVIEW_MODES.join(" / "), new.review_mode),
+        ));
+    }
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    // 父任务存在才能挂；已经收尾的任务下面不该再长新枝
+    let parent = match new.parent {
+        Some(reference) => {
+            let parent = get(&tx, reference)?;
+            if matches!(parent.status.as_str(), "completed" | "cancelled") {
+                return Err(AppError::new(
+                    ErrorCode::TaskStateInvalid,
+                    format!("{} 已经 {}，不能再挂子任务", parent.code, parent.status),
+                ));
+            }
+            Some(parent)
+        }
+        None => None,
+    };
+
+    // 里程碑归属：显式指定优先，否则继承父任务
+    let milestone_ref = new.milestone.map(str::to_string).or_else(|| {
+        parent.as_ref().and_then(|p| p.milestone_code.clone())
+    });
+    let milestone = match milestone_ref.as_deref() {
+        Some(reference) => Some(crate::milestones::get(&tx, reference)?),
+        None => None,
+    };
+
+    // 锁了的里程碑就是终点：不接受新卡，也不接受新子任务
+    crate::milestones::ensure_open_for_new_task(
+        &tx,
+        milestone.as_ref(),
+        parent.as_ref().map(|p| p.code.as_str()),
+    )?;
+
     let code = next_code(&tx, "task", "TASK")?;
     let id = uuid::Uuid::new_v4().to_string();
     let now = now_ts();
-    let criteria = serde_json::to_string(acceptance).unwrap_or_else(|_| "[]".to_string());
+    let criteria = serde_json::to_string(new.acceptance).unwrap_or_else(|_| "[]".to_string());
 
     tx.execute(
-        "INSERT INTO tasks (id, code, title, description, role, priority, status,
-                            acceptance_criteria, created_by, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'available', ?7, ?8, ?9, ?9)",
-        params![id, code, title.trim(), description, role, priority, criteria, actor.id, now],
+        "INSERT INTO tasks (id, code, parent_id, title, description, role, priority, status,
+                            acceptance_criteria, milestone_id, review_mode, created_by, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'available', ?8, ?9, ?10, ?11, ?12, ?12)",
+        params![
+            id,
+            code,
+            parent.as_ref().map(|p| p.id.clone()),
+            new.title.trim(),
+            new.description,
+            new.role,
+            new.priority,
+            criteria,
+            milestone.as_ref().map(|m| m.id.clone()),
+            new.review_mode,
+            actor.id,
+            now
+        ],
     )?;
 
     let event_id = events::append(
@@ -272,15 +361,33 @@ pub fn create(
         &actor.id,
         "task",
         &id,
-        json!({"code": code, "title": title, "role": role, "priority": priority}),
+        json!({
+            "code": code,
+            "title": new.title,
+            "role": new.role,
+            "priority": new.priority,
+            "parent": parent.as_ref().map(|p| p.code.clone()),
+            "milestone": milestone.as_ref().map(|m| m.code.clone()),
+            "review_mode": new.review_mode,
+        }),
     )?;
 
     let mut recipients = Vec::new();
-    if let Some(role) = role {
+    if let Some(role) = new.role {
         let mut stmt = tx.prepare("SELECT id FROM agents WHERE role = ?1 AND id <> ?2")?;
         let ids = stmt.query_map(params![role, actor.id], |r| r.get::<_, String>(0))?;
         for id in ids {
             recipients.push(id?);
+        }
+    }
+    // 父任务的负责人与参与者都该知道下面多了张卡
+    if let Some(parent) = &parent {
+        if let Some(assignee) = &parent.assignee {
+            recipients.push(assignee.clone());
+        }
+        recipients.push(parent.created_by.clone());
+        for participant in &parent.participants {
+            recipients.push(participant.agent_id.clone());
         }
     }
     events::notify(&tx, event_id, &recipients)?;
@@ -288,6 +395,21 @@ pub fn create(
     let task = get(&tx, &code)?;
     tx.commit()?;
     Ok(task)
+}
+
+/// 直接子任务，按创建顺序
+pub fn subtasks(conn: &Connection, task_id: &str) -> Result<Vec<Task>> {
+    let sql = format!(
+        "SELECT {COLS} FROM tasks t WHERE t.parent_id = ?1 ORDER BY t.created_at, t.code"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![task_id], from_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    attach_participants(conn, &mut out)?;
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -388,12 +510,27 @@ fn ensure_permission(actor: &Agent, task: &Task, op: Op) -> Result<()> {
             }
         }
         Op::Review | Op::Reject | Op::Complete | Op::Cancel => {
-            if can_review(actor, &task.created_by) {
+            let is_assignee = task.assignee.as_deref() == Some(actor.id.as_str());
+            // 独立任务（self / auto）自己收尾，不需要找第二个人来背这一跳
+            let self_review = matches!(task.review_mode.as_str(), "self" | "auto");
+            if can_review(actor, &task.created_by) || (self_review && is_assignee) {
                 Ok(())
+            } else if self_review {
+                Err(AppError::new(
+                    ErrorCode::PermissionDenied,
+                    format!(
+                        "{} 是独立任务，只有负责人自己、创建者或 reviewer / human / lead 能验收",
+                        task.code
+                    ),
+                ))
             } else {
                 Err(AppError::new(
                     ErrorCode::PermissionDenied,
-                    "只有任务创建者或 reviewer / human / lead 角色可以审核",
+                    format!(
+                        "{} 需要别人验收：创建者或 reviewer / human / lead 才能执行；\
+                         想自己收尾就把任务建成 --review self",
+                        task.code
+                    ),
                 ))
             }
         }
@@ -440,6 +577,33 @@ pub fn apply(
     }
 
     let now = now_ts();
+    // auto 任务提交即完成，中间不插"等别人来审"这一跳
+    let auto_done = op == Op::Submit && task.review_mode == "auto";
+    let target = if auto_done { "completed" } else { op.target() };
+
+    // 子任务没做完不许收父任务：这是"防遗漏"的最后一颗螺丝
+    if op == Op::Complete || auto_done {
+        let mut stmt = tx.prepare(
+            "SELECT code FROM tasks WHERE parent_id = ?1
+               AND status NOT IN ('completed', 'cancelled') ORDER BY code",
+        )?;
+        let open: Vec<String> = stmt
+            .query_map(params![task.id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !open.is_empty() {
+            return Err(AppError::new(
+                ErrorCode::TaskStateInvalid,
+                format!(
+                    "{} 还有 {} 个子任务没收尾：{}。先把它们做完或 cancel，再收父任务",
+                    task.code,
+                    open.len(),
+                    open.join("、")
+                ),
+            )
+            .with_details(json!({"open_subtasks": open})));
+        }
+    }
+
     let changed = match op {
         Op::Claim => tx.execute(
             "UPDATE tasks SET status='claimed', assignee=?1, updated_at=?2
@@ -454,6 +618,12 @@ pub fn apply(
             "UPDATE tasks SET status='blocked', block_reason=?1, updated_at=?2
              WHERE id=?3 AND status=?4",
             params![reason, now, task.id, from],
+        )?,
+        Op::Submit if auto_done => tx.execute(
+            "UPDATE tasks SET status='completed', submitted_at=?1, completed_at=?1,
+                             completed_by=?2, updated_at=?1
+             WHERE id=?3 AND status=?4",
+            params![now, actor.id, task.id, from],
         )?,
         Op::Submit => tx.execute(
             "UPDATE tasks SET status='submitted', submitted_at=?1, updated_at=?1
@@ -470,9 +640,9 @@ pub fn apply(
             params![reason, now, task.id, from],
         )?,
         Op::Complete => tx.execute(
-            "UPDATE tasks SET status='completed', completed_at=?1, updated_at=?1
-             WHERE id=?2 AND status=?3",
-            params![now, task.id, from],
+            "UPDATE tasks SET status='completed', completed_at=?1, completed_by=?2, updated_at=?1
+             WHERE id=?3 AND status=?4",
+            params![now, actor.id, task.id, from],
         )?,
         Op::Cancel => tx.execute(
             "UPDATE tasks SET status='cancelled', updated_at=?1 WHERE id=?2 AND status=?3",
@@ -495,15 +665,16 @@ pub fn apply(
 
     let event_id = events::append(
         &tx,
-        op.event_type(),
+        if auto_done { "TASK_COMPLETED" } else { op.event_type() },
         &actor.id,
         "task",
         &task.id,
         json!({
             "code": task.code,
             "from": from,
-            "to": op.target(),
+            "to": target,
             "reason": reason,
+            "auto": auto_done,
         }),
     )?;
 

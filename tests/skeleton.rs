@@ -11,7 +11,9 @@ const EXPECTED_TABLES: &[&str] = &[
     "events",
     "idempotency",
     "messages",
+    "milestones",
     "notifications",
+    "pits",
     "projects",
     "task_dependencies",
     "task_participants",
@@ -90,9 +92,9 @@ fn init_creates_skeleton_and_schema() {
     let delete_blocked = conn.execute("DELETE FROM events WHERE event_uuid='e-1'", []).is_err();
     assert!(delete_blocked, "events 删除应被触发器拒绝");
 
-    // 发号器初值
+    // 发号器初值：task / message / decision / milestone / pit
     let counters: i64 = conn.query_row("SELECT COUNT(*) FROM counters", [], |r| r.get(0)).unwrap();
-    assert_eq!(counters, 3);
+    assert_eq!(counters, 5);
 
     // WAL 已生效
     let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();

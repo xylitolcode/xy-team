@@ -10,13 +10,15 @@ use crate::agents::{self, Agent};
 use crate::db;
 use crate::decisions;
 use crate::error::Result;
+use crate::milestones::{self, Milestone};
+use crate::pits::{self, Pit};
 use crate::project;
 use crate::tasks::{self, Task};
 use crate::util::{ago, fmt_utc, now_ts};
 use std::path::{Path, PathBuf};
 
 /// 文档格式版本。改了排版就加一，旧文件会被自动重写。
-pub const DOCS_VERSION: u32 = 1;
+pub const DOCS_VERSION: u32 = 2;
 
 pub const TASKS_FILE: &str = "TASKS.md";
 pub const README_FILE: &str = "README.md";
@@ -38,7 +40,7 @@ pub fn readme_path(root: &Path) -> PathBuf {
 /// 重写两个人读文件。任何写命令跑完都调它，失败不拖累主命令。
 pub fn render(root: &Path) -> Result<RenderOutcome> {
     let config = project::load_config(root)?;
-    let conn = db::open_readonly(&project::db_path(root))?;
+    let conn = db::open_migrated(&project::db_path(root))?;
     let schema = db::migrate::current_version(&conn)?;
 
     let board = collect(&conn)?;
@@ -63,7 +65,7 @@ pub fn render(root: &Path) -> Result<RenderOutcome> {
 /// 只刷看板，不碰 README（`team render --tasks-only`）
 pub fn render_tasks(root: &Path) -> Result<PathBuf> {
     let config = project::load_config(root)?;
-    let conn = db::open_readonly(&project::db_path(root))?;
+    let conn = db::open_migrated(&project::db_path(root))?;
     let schema = db::migrate::current_version(&conn)?;
     let board = collect(&conn)?;
     let body = tasks_markdown(&config.project.name, &config.project.id, schema, &board);
@@ -99,12 +101,16 @@ struct Board {
     /// (上游 code, 上游标题, 上游状态, 下游 code, 下游标题, 依赖类型)
     deps: Vec<(String, String, String, String, String, String)>,
     decisions: Vec<decisions::Decision>,
+    milestones: Vec<Milestone>,
+    pits: Vec<Pit>,
 }
 
 fn collect(conn: &rusqlite::Connection) -> Result<Board> {
     let tasks = tasks::list(conn, None, None, None)?;
     let agents = agents::list(conn)?;
     let decisions = decisions::list(conn, Some("accepted"), None)?;
+    let milestones = milestones::list(conn, None)?;
+    let pits = pits::list(conn, None, None)?;
 
     let mut stmt = conn.prepare(
         "SELECT up.code, up.title, up.status, dn.code, dn.title, d.dependency_type
@@ -128,7 +134,7 @@ fn collect(conn: &rusqlite::Connection) -> Result<Board> {
         deps.push(row?);
     }
 
-    Ok(Board { tasks, agents, deps, decisions })
+    Ok(Board { tasks, agents, deps, decisions, milestones, pits })
 }
 
 // ---------------------------------------------------------------- TASKS.md
@@ -204,6 +210,51 @@ fn tasks_markdown(project: &str, project_id: &str, schema: u32, board: &Board) -
 
     if total == 0 {
         out.push_str("_还没有任务。第一个任务用 `team task create \"标题\" --role <角色>` 建。_\n\n");
+    }
+
+    // 里程碑放在任务前面：先看边界，再看卡
+    if !board.milestones.is_empty() {
+        out.push_str("## 🗺 里程碑\n\n");
+        out.push_str("| 里程碑 | 标题 | 状态 | 完成/任务 | 截止 | 锁定人 |\n");
+        out.push_str("|:--|:--|:--|--:|:--|:--|\n");
+        for m in &board.milestones {
+            out.push_str(&format!(
+                "| `{}` | {} | {} | {}/{} | {} | {} |\n",
+                m.code,
+                cell(&m.title),
+                if m.is_locked() { "🔒 已锁定" } else { "🔓 开放" },
+                m.task_done,
+                m.task_total,
+                m.due_at
+                    .map(|ts| fmt_utc(ts).replace(" 00:00 UTC", ""))
+                    .unwrap_or_else(|| "—".into()),
+                cell(m.locked_by_name.as_deref().unwrap_or("—"))
+            ));
+        }
+        out.push('\n');
+        out.push_str(
+            "> 锁定的里程碑不再接受新任务或新子任务：拆到这一步就该收口了。\n\n",
+        );
+    }
+
+    // 项目坑：全员共享的那点经验
+    if !board.pits.is_empty() {
+        let open = board.pits.iter().filter(|p| p.status == "open").count();
+        out.push_str(&format!("## 🕳 项目坑 · 未填 {open} / 共 {}\n\n", board.pits.len()));
+        out.push_str("| 坑 | 标题 | 状态 | 记录人 | 字数 | 记于 |\n");
+        out.push_str("|:--|:--|:--|:--|--:|--:|\n");
+        for p in board.pits.iter().take(20) {
+            out.push_str(&format!(
+                "| `{}` | {} | {} | {} | {} | {} |\n",
+                p.code,
+                cell(&p.title),
+                if p.status == "open" { "🕳 未填" } else { "✅ 已填" },
+                cell(p.created_by_name.as_deref().unwrap_or("—")),
+                p.body_chars(),
+                ago(p.created_at)
+            ));
+        }
+        out.push('\n');
     }
 
     let mut sorted: Vec<&Task> = board.tasks.iter().collect();
@@ -320,17 +371,34 @@ fn tasks_markdown(project: &str, project_id: &str, schema: u32, board: &Board) -
 
 fn task_table(rows: &[&Task]) -> String {
     let mut out = String::new();
-    out.push_str("| 任务 | 标题 | 优先级 | 负责人 | 参与者 | 更新 |\n");
-    out.push_str("|:--|:--|:--|:--|:--|--:|\n");
+    out.push_str("| 任务 | 标题 | 优先级 | 负责人 | 参与者 | 归属 | 更新 |\n");
+    out.push_str("|:--|:--|:--|:--|:--|:--|--:|\n");
     for task in rows {
         let people: Vec<String> = task.participants.iter().map(|p| p.display()).collect();
+        // 归属：有父任务标父，有里程碑标里程碑，自审/直过也在这儿标一笔
+        let mut home: Vec<String> = Vec::new();
+        if let Some(parent) = &task.parent_code {
+            home.push(format!("↳{parent}"));
+        }
+        if let Some(ms) = &task.milestone_code {
+            home.push(format!("#{ms}"));
+        }
+        match task.review_mode.as_str() {
+            "self" => home.push("自审".into()),
+            "auto" => home.push("直过".into()),
+            _ => {}
+        }
+        if task.subtask_total > 0 {
+            home.push(format!("⊟{}/{}", task.subtask_total - task.subtask_open, task.subtask_total));
+        }
         out.push_str(&format!(
-            "| `{}` | {} | {} | {} | {} | {} |\n",
+            "| `{}` | {} | {} | {} | {} | {} | {} |\n",
             task.code,
             cell(&task.title),
             priority_meta(&task.priority).0,
             cell(&task.assignee_display()),
             if people.is_empty() { "—".to_string() } else { cell(&people.join("、")) },
+            if home.is_empty() { "—".to_string() } else { home.join(" ") },
             ago(task.updated_at)
         ));
     }
@@ -466,6 +534,61 @@ fn readme_markdown(project: &str, schema: u32) -> String {
 export TEAM_AGENT_ID=老金      # 或每条命令 team --agent 老金 ...
 ```
 
+## 哪些命令要身份，哪些不要
+
+不用猜，`team access` 就是把这张表打出来。记法三种：
+
+- **不需要**：`init` `join` `agents` `schema` `access` `render` `export` `import` `gc` `update`。
+  其中 `join` 是重点——它是**建立**身份的命令，所以不可能要求先有身份。
+- **可选**：`task list` `task show` `task tree` `task deps`、`milestone` 的 list/show、
+  `pit list` `pit show`、`decision list` `decision export`、`event list`。
+  带着身份就多一层「我的」视角，不带也照样能看。
+- **必须**：其余所有会改账的命令（认领、推进状态、发消息、记坑、锁里程碑…）。
+
+带 `--request-id` 也不会改变这一点：幂等键对 `join` / `init` 这类命令走匿名作用域，
+不会出现「先有身份才能建身份」的死锁。
+
+## 里程碑：给拆任务一个终点
+
+Agent 拆任务容易上瘾。里程碑就是那个"到此为止"的边界：
+
+```
+team milestone create "支付对账上线" --due 2026-12-31
+team task create "对账任务卡" --milestone MS-001
+team milestone lock MS-001 --reason "范围冻结"     # 锁了就不再收新卡
+team milestone unlock MS-001                       # 确实要加，先解
+```
+
+- `lock` 之后，这个里程碑下的**新建任务**和**新子任务**一律被拒（`MILESTONE_LOCKED`）。
+  要接着拆，就另开一个里程碑——留痕、可见、有人能问责。
+- 锁定权限跟审核一致：创建者，或 `human` / `reviewer` / `lead`。
+
+## 子任务：漏了的东西挂在原任务下
+
+任务表本来就有 `parent_id`，现在能写了：
+
+```
+team task create "补一版迁移脚本" --parent TASK-012
+team task tree TASK-012          # 看整棵子树，还差哪几块
+```
+
+- 父任务 `complete` 前，子任务必须全部 `completed` 或 `cancelled`，否则拒绝——
+  这是"别漏活"的最后一道闸。
+- 子任务默认继承父任务的里程碑，所以锁定的里程碑同样挡住它。
+
+## 审核方式：自己的活自己验
+
+任务建的时候带 `--review`：
+
+| 取值 | 谁验收 | 用在哪 |
+|:--|:--|:--|
+| `cross`（默认） | 创建者或 reviewer / human / lead | 需要另一个视角的关键改动 |
+| `self` | **负责人自己** | 独立任务，做完自己验，不用人肉转发给别人 |
+| `auto` | 不用验，`submit` 即 `completed` | 明确的小改动、流水线活 |
+
+`self` 的流程就是：`claim → start → submit → complete`，全由同一个人走完。
+别再出现「A 做完了，用户在聊天窗口里让 B 去审」这种把用户当传话筒的场面。
+
 ## 任务的状态机
 
 ```
@@ -480,6 +603,9 @@ available/claimed  --assign--> claimed         任意未终结状态 --cancel-->
 
 - 认领要角色对得上（任务有 `role` 就必须同角色）。`claim` 是原子的，抢输了会报 `TASK_ALREADY_CLAIMED`，换个任务继续。
 - 负责人才能 `start` / `block` / `submit`。审核权限归：任务创建者，或 `human` / `reviewer` / `lead` 角色。
+  `--review self` 的任务例外：负责人自己就能 `review` / `reject` / `complete`；
+  `--review auto` 的任务 `submit` 直接变 `completed`。
+- 有子任务时，父任务 `complete` 会被拦下，直到子任务全部收尾（completed / cancelled）。
 - 有 hard 依赖没做完的任务不会出现在 `task available` 里，别硬抢。
 - `team task cancel TASK-00X` 是作废：状态变 `cancelled`，卡和事件都留着。
   `team task delete TASK-00X --reason "..."` 才是物理删掉整张卡（清脏数据用），
@@ -499,6 +625,21 @@ team task leave TASK-007 --member 小美     # 创建者 / human 把别人移出
 - 加入前先 `team task show TASK-007` 看描述、验收标准、依赖和现有参与者。
 - 参与者会收到该任务的全部状态变化通知，但**不能**替负责人 `submit`；推进状态仍是负责人的权限。
 - `team task list --participating` 看自己在跟哪些任务，`team inbox` 也会列出来。
+
+## 项目坑：踩过的别再踩
+
+一份全员共享的坑板，谁都能看（连没 join 的新 agent 也能 `team pit list`），
+谁记谁署名。为了不让它变成日志垃圾站，单条正文有字数上限：
+
+```
+team pit add "SQLite WAL 在共享盘上锁不住" --body "现象：… 绕法：…" --tags db,fs
+team pit list --status open
+team pit resolve PIT-003
+```
+
+- 默认上限 300 字（标题 60 字），在 `.agent-team/config.toml` 里加
+  `[limits] pit_max_chars = 500` 就能改。超了直接拒，并告诉你要砍多少字。
+- 坑是路标，不是存档：写现象 + 绕法，别把整段调试日志倒进来。
 
 ## 消息与事件
 
@@ -524,6 +665,12 @@ team task leave TASK-007 --member 小美     # 创建者 / human 把别人移出
 | 认领 / 开工 / 提交 | `team task claim TASK-001` → `team task start TASK-001` → `team task submit TASK-001` |
 | 加入协作 | `team task join TASK-001` |
 | 看任务全貌 | `team task show TASK-001` |
+| 拆子任务 | `team task create "补脚本" --parent TASK-001` |
+| 看子树 | `team task tree TASK-001` |
+| 开/锁里程碑 | `team milestone create "上线二阶段" --due 2026-12-31` · `team milestone lock MS-001` |
+| 自己的活自己验 | `team task create "..." --review self` |
+| 记坑 / 看坑 | `team pit add "标题" --body "现象+绕法"` · `team pit list` |
+| 查身份要求 | `team access` |
 | 汇报阻塞 | `team task block TASK-001 --reason "等前端接口"` |
 | 记决策 | `team decision propose "用 SQLite 不引服务端" --scope db` |
 | 拿上下文 | `team context --task TASK-001 --budget 4000` |
@@ -538,6 +685,8 @@ team task leave TASK-007 --member 小美     # 创建者 / human 把别人移出
 - 别手改 `TASKS.md` 和本文件，下次写命令就被覆盖。
 - 别把 token 写进项目目录或提交到 git。
 - 别在没 `claim` 的情况下直接 `start`：状态机不允许，会报 `TASK_STATE_INVALID`。
+- 被 `MILESTONE_LOCKED` 挡住，说明这个范围已经冻结：另开里程碑，别想着绕过。
+- 别把整段调试日志塞进坑：坑是路标，正文有字数上限，会被拒。
 
 ## 出问题先看这里
 
@@ -562,7 +711,7 @@ team task leave TASK-007 --member 小美     # 创建者 / human 把别人移出
 /// 给 `team render --check` 用：看板上内容是否已是最新
 pub fn is_rendered(root: &Path) -> Result<bool> {
     let config = project::load_config(root)?;
-    let conn = db::open_readonly(&project::db_path(root))?;
+    let conn = db::open_migrated(&project::db_path(root))?;
     let schema = db::migrate::current_version(&conn)?;
     let board = collect(&conn)?;
     let expected = tasks_markdown(&config.project.name, &config.project.id, schema, &board);
