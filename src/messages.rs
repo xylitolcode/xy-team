@@ -140,6 +140,17 @@ pub fn list(
     Ok(rows)
 }
 
+/// 全项目的消息，不按身份过滤。**只读**，给 TUI 的人类视角用。
+///
+/// `list` 是「我的收件箱」，必须知道 actor 是谁；TUI 不带身份（带了就会
+/// `agents::touch` 写 last_seen，把一个纯观察者变成活跃参与者），所以单独开一个口。
+pub fn list_all(conn: &Connection, limit: i64) -> Result<Vec<Message>> {
+    let sql = format!("SELECT {COLS} FROM messages m ORDER BY m.created_at DESC, m.code DESC LIMIT ?1");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![limit], from_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 fn next_code(conn: &Connection) -> Result<String> {
     conn.execute("UPDATE counters SET value = value + 1 WHERE name = 'message'", [])?;
     let value: i64 =

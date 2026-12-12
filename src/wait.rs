@@ -109,13 +109,23 @@ pub fn list(
     Ok(rows)
 }
 
+/// 最新的 N 条事件，倒序。**只读**，给 TUI 的事件流用。
+///
+/// `list` 是「游标之后有哪些」，天然升序；看板要的是「最近发生了什么」，
+/// 升序取 limit 只会拿到最早的 N 条（这个坑 `team event list` 已经踩过）。
+pub fn recent(conn: &Connection, limit: i64) -> Result<Vec<Event>> {
+    let sql = format!("SELECT {COLS} FROM events e ORDER BY e.id DESC LIMIT ?1");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![limit], from_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Filter {
     pub from: Option<String>,
     pub task_id: Option<String>,
     pub event_type: Option<String>,
 }
-
 impl Filter {
     pub fn is_empty(&self) -> bool {
         self.from.is_none() && self.task_id.is_none() && self.event_type.is_none()

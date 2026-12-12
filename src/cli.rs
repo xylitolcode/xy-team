@@ -229,6 +229,9 @@ pub enum Command {
         #[arg(long)]
         keep_going: bool,
     },
+
+    /// 只读看板：给人看的项目全景（终端界面，不写库、不带身份）
+    Tui,
 }
 
 #[derive(Debug, Subcommand)]

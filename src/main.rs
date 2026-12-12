@@ -18,6 +18,7 @@ mod pits;
 mod project;
 mod snapshot;
 mod tasks;
+mod tui;
 mod update;
 mod util;
 mod views;
@@ -91,6 +92,7 @@ const ACCESS_ROWS: &[(&str, IdentityNeed, &str)] = &[
     ("context", IdentityNeed::Required, "上下文按我的视角拼"),
     ("wait", IdentityNeed::Required, "要写自己的事件游标"),
     ("batch", IdentityNeed::NotNeeded, "批量执行壳子，身份由里面每条命令各自决定"),
+    ("tui", IdentityNeed::NotNeeded, "只读看板，给人看；绝不带身份——带了就会写 last_seen"),
     ("event.list", IdentityNeed::Optional, "有身份顺带给游标，没有也能读"),
     ("msg.send", IdentityNeed::Required, "发件人必须有身份"),
     ("msg.list", IdentityNeed::Required, "看「发给我的」"),
@@ -164,6 +166,7 @@ fn identity_name(cmd: &Command) -> String {
         Command::Context { .. } => "context".into(),
         Command::Wait { .. } => "wait".into(),
         Command::Batch { .. } => "batch".into(),
+        Command::Tui => "tui".into(),
         Command::Event { .. } => "event.list".into(),
         Command::Msg { cmd } => match cmd {
             MsgCmd::Send { .. } => "msg.send",
@@ -547,6 +550,8 @@ fn skip_notice_tail(cmd: &Command) -> bool {
             | Command::Schema
             | Command::Agents
             | Command::Gc { .. }
+            // TUI 是纯观察者：尾巴会写游标、还会把通知置为已读，等于替 Agent 吃掉事件
+            | Command::Tui
             | Command::Msg { cmd: MsgCmd::List { .. } }
             | Command::Msg { cmd: MsgCmd::Show { .. } }
     )
@@ -842,6 +847,7 @@ fn dispatch(cli: &Cli) -> Result<Report> {
         Command::Update { cmd } => cmd_update(cmd),
         // 走到这里说明是被 batch 段里又写了 batch，run_batch 已经拦过一次
         Command::Batch { .. } => Err(AppError::new(ErrorCode::Usage, "batch 不能再套 batch")),
+        Command::Tui => cmd_tui(cli),
         Command::Wait { timeout, interval, from, task, event_type, from_cursor, follow } => cmd_wait(
             cli,
             timeout,
@@ -1120,6 +1126,17 @@ fn cmd_agents(cli: &Cli) -> Result<Report> {
     });
 
     Ok(Report { text: text.trim_end().to_string(), data })
+}
+
+// ---------------------------------------------------------------- tui
+
+/// 只读看板。刻意不走 `open_db`（它会迁移、写库），也不用 `authenticate`
+/// （它会 touch last_seen）—— 观察者不能因为看了一眼就变成参与者。
+fn cmd_tui(cli: &Cli) -> Result<Report> {
+    let ctx = project_ctx(cli)?;
+    tui::run(&project::db_path(&ctx.root), &ctx.project_name)?;
+    // 界面自己就是输出，退出后不再打印任何东西
+    Ok(Report { text: String::new(), data: json!({ "tui": "closed" }) })
 }
 
 // ---------------------------------------------------------------- schema

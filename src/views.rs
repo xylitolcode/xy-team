@@ -174,6 +174,129 @@ pub fn mutual_waits(threads: &[OpenThread]) -> Vec<String> {
         .collect()
 }
 
+// ---------------------------------------------------------------- 全局视角
+
+/// 一条未闭环的会话，**不分你我**。给人看的：谁在等谁、等什么。
+///
+/// `OpenThread` 的 role/peer 是相对某个 actor 的（我欠 / 我在等），TUI 没有
+/// 「我」，所以另立一个不带视角的结构。判定口径与 `open_threads` 完全一致：
+/// 只看线程里最新那条，且必须是询问类。
+#[derive(Debug, Clone)]
+pub struct GlobalThread {
+    /// 线程根
+    pub root: String,
+    /// 最新那条（决定这条线算不算欠着）
+    pub anchor_code: String,
+    pub from_name: String,
+    pub to_name: String,
+    pub msg_type: String,
+    pub subject: String,
+    pub expects: Option<String>,
+    pub task_code: Option<String>,
+    /// 线程里的消息条数
+    pub count: i64,
+    pub created_at: i64,
+}
+
+/// 全项目未闭环的会话。**只读**，给 TUI 用。
+pub fn open_threads_all(conn: &Connection) -> Result<Vec<GlobalThread>> {
+    let mut stmt = conn.prepare(
+        "SELECT m.code, COALESCE(m.root_id, m.id), m.type, m.subject, m.expects,
+                m.created_at,
+                COALESCE((SELECT name FROM agents WHERE agents.id = m.from_agent), '?') AS from_name,
+                COALESCE((SELECT name FROM agents WHERE agents.id = m.to_agent), '?') AS to_name,
+                (SELECT code FROM tasks WHERE tasks.id = m.task_id) AS task_code
+           FROM messages m
+          WHERE m.closed_at IS NULL
+            AND m.status NOT IN ('resolved', 'closed')
+          ORDER BY m.created_at ASC, m.code ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, Option<String>>(8)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    // 按线程根聚合，保持「最新那条」的语义：结果集按时间升序，组内最后一条就是锚点
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: std::collections::HashMap<String, Vec<_>> = std::collections::HashMap::new();
+    for row in rows {
+        if !groups.contains_key(&row.1) {
+            order.push(row.1.clone());
+        }
+        groups.entry(row.1.clone()).or_default().push(row);
+    }
+
+    let mut out = Vec::new();
+    for root in order {
+        let group = match groups.remove(&root) {
+            Some(group) => group,
+            None => continue,
+        };
+        let anchor = match group.last() {
+            Some(last) => last,
+            None => continue,
+        };
+        if !ASK_TYPES.contains(&anchor.2.as_str()) {
+            continue;
+        }
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE COALESCE(root_id, id) = ?1",
+                params![root],
+                |r| r.get(0),
+            )
+            .unwrap_or(group.len() as i64);
+        out.push(GlobalThread {
+            root,
+            anchor_code: anchor.0.clone(),
+            msg_type: anchor.2.clone(),
+            subject: anchor.3.clone(),
+            expects: anchor.4.clone(),
+            created_at: anchor.5,
+            from_name: anchor.6.clone(),
+            to_name: anchor.7.clone(),
+            task_code: anchor.8.clone(),
+            count,
+        });
+    }
+    // 最老的排前面：拖得越久越该有人管
+    out.sort_by_key(|t| t.created_at);
+    Ok(out)
+}
+
+/// 全局互等：A 等 B 的同时 B 也在等 A。返回 (A, B) 对，A < B 去重。
+///
+/// 这是**只有人能拍板**的状态：两个 Agent 都挂着，谁也不会先动。
+pub fn mutual_waits_all(threads: &[GlobalThread]) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for a in threads {
+        for b in threads {
+            if a.from_name == b.to_name && a.to_name == b.from_name && a.from_name != a.to_name {
+                let pair = if a.from_name < b.from_name {
+                    (a.from_name.clone(), b.from_name.clone())
+                } else {
+                    (b.from_name.clone(), a.from_name.clone())
+                };
+                if !pairs.contains(&pair) {
+                    pairs.push(pair);
+                }
+            }
+        }
+    }
+    pairs
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Notice {
     pub event_id: i64,
