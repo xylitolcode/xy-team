@@ -15,6 +15,105 @@ pub const PRIORITIES: &[&str] = &["low", "normal", "high", "urgent"];
 /// - `auto`：提交即完成，流水线活或改动极小的活用它
 pub const REVIEW_MODES: &[&str] = &["cross", "self", "auto"];
 
+/// 领取租约的默认时长（分钟）。项目可用 `projects.claim_ttl_minutes` 覆盖。
+///
+/// 为什么要有租约：有人领了卡就掉线、换了项目，卡还挂在他名下，别人不敢动。
+/// 这类「持有并等待」光看依赖环是看不出来的——环里每个人都在动，
+/// 而僵尸持有者是完全不动的那一个。
+pub const DEFAULT_CLAIM_TTL_MINUTES: i64 = 20;
+
+pub fn lease_ttl_minutes(conn: &Connection) -> i64 {
+    conn.query_row("SELECT claim_ttl_minutes FROM projects LIMIT 1", [], |r| {
+        r.get::<_, Option<i64>>(0)
+    })
+    .ok()
+    .flatten()
+    .filter(|minutes| *minutes > 0)
+    .unwrap_or(DEFAULT_CLAIM_TTL_MINUTES)
+}
+
+/// WIP 上限默认值：一个人同时压着几张没做完的卡。
+///
+/// 并行链一多，人就会领一堆、每张只推进 10%，然后所有人都在等别人的 90%。
+/// 这种"看起来很忙"的状态，跟死锁的体感一模一样，但谁都找不到环——
+/// 环不在依赖里，在人的注意力里。上限逼着先把一件事做到能交付。
+pub const DEFAULT_MAX_ACTIVE_TASKS: i64 = 3;
+
+pub fn max_active_tasks(conn: &Connection) -> i64 {
+    conn.query_row("SELECT max_active_tasks FROM projects LIMIT 1", [], |r| {
+        r.get::<_, Option<i64>>(0)
+    })
+    .ok()
+    .flatten()
+    .filter(|cap| *cap > 0)
+    .unwrap_or(DEFAULT_MAX_ACTIVE_TASKS)
+}
+
+/// 手上还压着几张：领了没做完的算，blocked 不算——
+/// 阻塞的卡他在等别人，不是他不干活，拿它占额度只会让人越等越死。
+fn active_tasks_held(conn: &Connection, agent_id: &str) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT code, title FROM tasks
+          WHERE assignee = ?1 AND status IN ('claimed', 'in_progress')
+          ORDER BY updated_at",
+    )?;
+    let rows = stmt
+        .query_map(params![agent_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// 续租。调用方必须先确认「这张卡确实在这个人手里」，
+/// 否则这里会变成「谁都能给别人的卡续命」。
+fn renew_lease(conn: &Connection, task_id: &str) -> Result<()> {
+    let ttl = lease_ttl_minutes(conn);
+    let now = now_ts();
+    conn.execute(
+        "UPDATE tasks SET lease_expires_at = ?1, heartbeat_at = ?2 WHERE id = ?3",
+        params![now + ttl * 60, now, task_id],
+    )?;
+    Ok(())
+}
+
+fn clear_lease(conn: &Connection, task_id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE tasks SET lease_expires_at = NULL, heartbeat_at = NULL WHERE id = ?1",
+        params![task_id],
+    )?;
+    Ok(())}
+
+/// 手动心跳：长任务跑了几十分钟没碰账本时，用它把租约顶住。
+/// 不写事件——心跳是节拍，不是事实，天天几十条会把审计流淹掉。
+pub fn beat(conn: &mut Connection, actor: &Agent, reference: &str) -> Result<Task> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get(&tx, reference)?;
+
+    let mine = task.assignee.as_deref() == Some(actor.id.as_str());
+    // 主理人也能替不在场的人续一下：手一抖回收了，重建上下文比续一次贵得多
+    if !mine && !crate::steward::is_steward(&tx, actor)? {
+        return Err(AppError::new(
+            ErrorCode::PermissionDenied,
+            format!("{} 不是你负责的卡，续不了它的租约", task.code),
+        ));
+    }
+    if !matches!(
+        task.status.as_str(),
+        "claimed" | "in_progress" | "blocked" | "submitted" | "reviewing"
+    ) {
+        return Err(AppError::new(
+            ErrorCode::TaskStateInvalid,
+            format!("{} 当前状态为 {}，没有可续的租约", task.code, task.status),
+        ));
+    }
+
+    renew_lease(&tx, &task.id)?;
+    let updated = get(&tx, &task.code)?;
+    tx.commit()?;
+    Ok(updated)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Task {
     pub id: String,
@@ -44,8 +143,14 @@ pub struct Task {
     /// 直接子任务总数 / 其中还没收尾的数量
     pub subtask_total: i64,
     pub subtask_open: i64,
+    /// 领取租约到期时刻。NULL = 没有租约（未领取，或老数据未升级）
+    pub lease_expires_at: Option<i64>,
+    /// 最后一次心跳
+    pub heartbeat_at: Option<i64>,
     /// 负责人之外主动加入的协作方
     pub participants: Vec<Participant>,
+    /// 第几轮。round 1 是原始需求，之后每追加一次 +1
+    pub round: i64,
 }
 
 impl Task {
@@ -85,7 +190,8 @@ const COLS: &str = "t.id, t.code, t.parent_id, t.title, t.description, t.role, t
                     (SELECT name FROM agents WHERE agents.id = t.completed_by) AS completed_by_name,
                     (SELECT COUNT(*) FROM tasks c WHERE c.parent_id = t.id) AS subtask_total,
                     (SELECT COUNT(*) FROM tasks c WHERE c.parent_id = t.id
-                       AND c.status NOT IN ('completed', 'cancelled')) AS subtask_open";
+                       AND c.status NOT IN ('completed', 'cancelled')) AS subtask_open,
+                    t.lease_expires_at, t.heartbeat_at, t.round";
 
 fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
     let criteria: String = row.get(9)?;
@@ -116,6 +222,9 @@ fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         completed_at: row.get(15)?,
         subtask_total: row.get(24)?,
         subtask_open: row.get(25)?,
+        lease_expires_at: row.get(26)?,
+        heartbeat_at: row.get(27)?,
+        round: row.get(28)?,
         participants: Vec::new(),
     })
 }
@@ -355,6 +464,14 @@ pub fn create(conn: &mut Connection, actor: &Agent, new: &NewTask<'_>) -> Result
         ],
     )?;
 
+    // 第一轮就是原始需求。它一旦写下就不再改写——
+    // 后来的改动都以「新的一轮」存在，历史因此可读。
+    tx.execute(
+        "INSERT INTO task_rounds (id, task_id, round, what, status, opened_by, opened_at)
+         VALUES (?1, ?2, 1, ?3, 'open', ?4, ?5)",
+        params![uuid::Uuid::new_v4().to_string(), id, new.title.trim(), actor.id, now],
+    )?;
+
     let event_id = events::append(
         &tx,
         "TASK_CREATED",
@@ -488,7 +605,19 @@ impl Op {
     }
 }
 
-fn ensure_permission(actor: &Agent, task: &Task, op: Op) -> Result<()> {
+/// 编排权：创建者 / 有审核角色的人 / 现任主理人。
+///
+/// 主理人有编排权，但没有验收权——他能改派、能取消、能调优先级，
+/// 不能替别人点「这活干完了」。取消是可逆的（重开一张就行），
+/// 验收是不可逆的（把没做好的东西记成做完了），这两件事不该由同一个人做。
+fn can_orchestrate(conn: &Connection, actor: &Agent, created_by: &str) -> Result<bool> {
+    if can_review(actor, created_by) {
+        return Ok(true);
+    }
+    crate::steward::is_steward(conn, actor)
+}
+
+fn ensure_permission(conn: &Connection, actor: &Agent, task: &Task, op: Op) -> Result<()> {
     match op {
         Op::Claim => match (&task.role, &actor.role) {
             (Some(required), Some(mine)) if required == mine => Ok(()),
@@ -509,7 +638,7 @@ fn ensure_permission(actor: &Agent, task: &Task, op: Op) -> Result<()> {
                 ))
             }
         }
-        Op::Review | Op::Reject | Op::Complete | Op::Cancel => {
+        Op::Review | Op::Reject | Op::Complete => {
             let is_assignee = task.assignee.as_deref() == Some(actor.id.as_str());
             // 独立任务（self / auto）自己收尾，不需要找第二个人来背这一跳
             let self_review = matches!(task.review_mode.as_str(), "self" | "auto");
@@ -534,8 +663,23 @@ fn ensure_permission(actor: &Agent, task: &Task, op: Op) -> Result<()> {
                 ))
             }
         }
+        // 取消是可逆动作：卡回到 cancelled，重开一张就行，所以编排者能做。
+        Op::Cancel => {
+            if can_orchestrate(conn, actor, &task.created_by)? {
+                Ok(())
+            } else {
+                Err(AppError::new(
+                    ErrorCode::PermissionDenied,
+                    format!(
+                        "{} 只有创建者、reviewer / human / lead 或项目主理人能取消",
+                        task.code
+                    ),
+                ))
+            }
+        }
         Op::Release => {
-            if task.assignee.as_deref() == Some(actor.id.as_str()) || can_review(actor, &task.created_by)
+            if task.assignee.as_deref() == Some(actor.id.as_str())
+                || can_orchestrate(conn, actor, &task.created_by)?
             {
                 Ok(())
             } else {
@@ -565,7 +709,7 @@ pub fn apply(
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let task = get(&tx, reference)?;
-    ensure_permission(actor, &task, op)?;
+    ensure_permission(&tx, actor, &task, op)?;
 
     let from = task.status.clone();
     if !op.allowed_from().contains(&from.as_str()) {
@@ -580,6 +724,32 @@ pub fn apply(
     // auto 任务提交即完成，中间不插"等别人来审"这一跳
     let auto_done = op == Op::Submit && task.review_mode == "auto";
     let target = if auto_done { "completed" } else { op.target() };
+
+    // WIP 上限：只在领新卡时拦。已经握在手里的卡继续推进，不受影响。
+    if op == Op::Claim {
+        let cap = max_active_tasks(&tx);
+        let held = active_tasks_held(&tx, &actor.id)?;
+        if held.len() as i64 >= cap {
+            let list = held
+                .iter()
+                .map(|(code, _)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("、");
+            return Err(AppError::new(
+                ErrorCode::TaskLimitReached,
+                format!(
+                    "{} 手上还有 {} 张没做完（{list}），上限 {cap}。\
+                     先交一张再领，或者把不需要的 release 掉",
+                    actor.name,
+                    held.len()
+                ),
+            )
+            .with_details(json!({
+                "held": held.iter().map(|(code, title)| json!({"code": code, "title": title})).collect::<Vec<_>>(),
+                "cap": cap,
+            })));
+        }
+    }
 
     // 子任务没做完不许收父任务：这是"防遗漏"的最后一颗螺丝
     if op == Op::Complete || auto_done {
@@ -663,6 +833,27 @@ pub fn apply(
         ));
     }
 
+    // 租约跟着状态走：手里有活就续上，收尾了就摘掉。
+    // 摘掉很重要——留着到期时间，下一轮扫描会把它当成"曾经有人持有"，
+    // 日志里多一条莫名其妙的回收记录。
+    // 判断依据是"落到哪儿"而不是"走的哪个动作"：auto 任务提交即完成，
+    // 走的是 Submit，结果同样是终态。
+    if matches!(target, "completed" | "cancelled") {
+        clear_lease(&tx, &task.id)?;
+    } else {
+        renew_lease(&tx, &task.id)?;
+    }
+
+    // 收尾就把这一轮关上：rounds 里 open 表示"这一轮还没结清"，
+    // 干完了还挂着 open，下一轮追加时就分不清哪一段是没做完的。
+    if target == "completed" {
+        tx.execute(
+            "UPDATE task_rounds SET status='closed', closed_at=?1, closed_by=?2
+              WHERE task_id=?3 AND status='open'",
+            params![now, actor.id, task.id],
+        )?;
+    }
+
     let event_id = events::append(
         &tx,
         if auto_done { "TASK_COMPLETED" } else { op.event_type() },
@@ -717,10 +908,10 @@ pub fn assign(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let task = get(&tx, reference)?;
 
-    if !can_review(actor, &task.created_by) {
+    if !can_orchestrate(&tx, actor, &task.created_by)? {
         return Err(AppError::new(
             ErrorCode::PermissionDenied,
-            "只有任务创建者或 human / reviewer / lead 可以指派任务",
+            "只有任务创建者、human / reviewer / lead 或项目主理人可以指派任务",
         ));
     }
     if !matches!(task.status.as_str(), "available" | "claimed") {
@@ -746,6 +937,30 @@ pub fn assign(
             ),
         )
         .with_details(json!({"agent": target.name, "off_duty_at": target.off_duty_at, "reason": target.off_duty_reason})));
+    }
+
+    // 派活也看 WIP 上限：硬塞过去，他手里就多一张推进不动的卡，
+    // 而这张卡在别人眼里是「有人在处理」——最贵的一种假象。
+    // --force 表示「我知道他满着，还是要给」，比如提前把下周的活放他名下。
+    if !force {
+        let cap = max_active_tasks(&tx);
+        let held = active_tasks_held(&tx, &target.id)?;
+        if held.len() as i64 >= cap {
+            let list = held
+                .iter()
+                .map(|(code, _)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("、");
+            return Err(AppError::new(
+                ErrorCode::TaskLimitReached,
+                format!(
+                    "{} 手上还有 {} 张没做完（{list}），上限 {cap}。要硬派就加 --force",
+                    target.name,
+                    held.len()
+                ),
+            )
+            .with_details(json!({"agent": target.name, "cap": cap})));
+        }
     }
 
     if let (Some(required), mine) = (&task.role, target.role.as_deref()) {
@@ -777,6 +992,10 @@ pub fn assign(
             format!("任务 {} 的状态刚被别人改掉，指派失败", task.code),
         ));
     }
+
+    // 空投也要给租约：卡落到某人名下那一刻就开始计时，
+    // 他不管就到期回收，免得"指了个已离职的人"把卡锁死
+    renew_lease(&tx, &task.id)?;
 
     let event_id = events::append(
         &tx,
@@ -830,7 +1049,9 @@ pub fn transfer(
     let task = get(&tx, reference)?;
 
     let is_assignee = task.assignee.as_deref() == Some(actor.id.as_str());
-    if !is_assignee && !can_review(actor, &task.created_by) {
+    // 主理人改派是断环的主要手段：A 等 B 的产物，把 B 那张卡换个人，
+    // 比让两边继续互相解释为什么卡住了快得多。
+    if !is_assignee && !can_orchestrate(&tx, actor, &task.created_by)? {
         return Err(AppError::new(
             ErrorCode::PermissionDenied,
             format!("{} 不是由 {} 负责，且无权转让", task.code, actor.name),
@@ -899,6 +1120,9 @@ pub fn transfer(
             format!("任务 {} 的负责人刚被别人改掉，转让失败", task.code),
         ));
     }
+
+    // 交棒同时把租约交给接手的人：不然新负责人刚接手就顶着一个快过期的租约
+    renew_lease(&tx, &task.id)?;
 
     let event_id = events::append(
         &tx,
@@ -1160,4 +1384,177 @@ pub fn delete(
         assignee_name: task.assignee_name,
         purged_events,
     })
+}
+
+// ---------------------------------------------------------------- 续轮
+
+/// 一轮的 what 上限。够写清楚一句要求，不够写一份需求文档——
+/// 写不下的说明该另开一张卡，而不是把卡继续拉长。
+pub const APPEND_WHAT_MAX: usize = 280;
+
+/// 超过几轮就提示拆卡。三轮之后的追加通常不是"再改一点"，
+/// 而是这张卡一开始就没分清边界。
+pub const APPEND_WARN_ROUND: i64 = 3;
+
+/// 超过告警轮数时给的一句话
+pub const APPEND_WARN_HINT: &str = "通常说明这张卡一开始就没分清边界，考虑拆成两张";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Round {
+    pub round: i64,
+    pub what: String,
+    pub status: String,
+    pub opened_at: i64,
+    pub closed_at: Option<i64>,
+    pub opened_by: Option<String>,
+    pub closed_by: Option<String>,
+}
+
+pub fn rounds(conn: &Connection, task_id: &str) -> Result<Vec<Round>> {
+    let mut stmt = conn.prepare(
+        "SELECT r.round, r.what, r.status, r.opened_at, r.closed_at,
+                (SELECT name FROM agents WHERE agents.id = r.opened_by),
+                (SELECT name FROM agents WHERE agents.id = r.closed_by)
+           FROM task_rounds r WHERE r.task_id = ?1 ORDER BY r.round",
+    )?;
+    let rows = stmt
+        .query_map(params![task_id], |row| {
+            Ok(Round {
+                round: row.get(0)?,
+                what: row.get(1)?,
+                status: row.get(2)?,
+                opened_at: row.get(3)?,
+                closed_at: row.get(4)?,
+                opened_by: row.get(5)?,
+                closed_by: row.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// 追加一轮：原卡继续，不另开。
+///
+/// 三种状态三种处理：
+///   - completed：复活回 available，负责人清空（上一轮做完的人未必是这一轮该做的人）
+///   - available / claimed / in_progress / blocked：直接加一轮要求，状态不动
+///   - submitted / reviewing：先验收或退回，一轮没结清时不叠加新要求
+pub fn append(conn: &mut Connection, actor: &Agent, reference: &str, what: &str) -> Result<Task> {
+    let what = what.trim();
+    if what.is_empty() {
+        return Err(AppError::new(
+            ErrorCode::Usage,
+            "append 需要 --what 写清这一轮要做什么",
+        ));
+    }
+    if what.chars().count() > APPEND_WHAT_MAX {
+        return Err(AppError::new(
+            ErrorCode::Usage,
+            format!(
+                "这一轮的要求 {} 字，超过上限 {APPEND_WHAT_MAX}；\
+                 写不下就说明该另开一张卡",
+                what.chars().count()
+            ),
+        ));
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get(&tx, reference)?;
+
+    let mine = task.assignee.as_deref() == Some(actor.id.as_str());
+    if !mine && !can_orchestrate(&tx, actor, &task.created_by)? {
+        return Err(AppError::new(
+            ErrorCode::PermissionDenied,
+            format!(
+                "{} 不是由 {} 负责。想做改动：负责人/创建者/主理人可以直接 append，\
+                 其他情况用 `team task note {} --body \"...\"` 留一条，等主理人定性",
+                task.code, actor.name, task.code
+            ),
+        ));
+    }
+
+    let from = task.status.clone();
+    if matches!(from.as_str(), "submitted" | "reviewing") {
+        return Err(AppError::new(
+            ErrorCode::TaskStateInvalid,
+            format!("{} 正在验收，先把这一轮收掉（complete 或 reject）再追加", task.code),
+        ));
+    }
+    if from == "cancelled" {
+        return Err(AppError::new(
+            ErrorCode::TaskStateInvalid,
+            format!("{} 已取消，取消的卡不续轮：另开一张说得更清楚", task.code),
+        ));
+    }
+
+    let now = now_ts();
+    let round = task.round + 1;
+
+    tx.execute(
+        "UPDATE task_rounds SET status='closed', closed_at=?1, closed_by=?2
+          WHERE task_id=?3 AND status='open'",
+        params![now, actor.id, task.id],
+    )?;
+    tx.execute(
+        "INSERT INTO task_rounds (id, task_id, round, what, status, opened_by, opened_at)
+         VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6)",
+        params![
+            uuid::Uuid::new_v4().to_string(),
+            task.id,
+            round,
+            what,
+            actor.id,
+            now
+        ],
+    )?;
+
+    let revived = from == "completed";
+    if revived {
+        // 复活：回到待认领，租约与完成痕迹一起清掉。
+        // 上一轮的完成记录留在 events 与 rounds 里，不会丢。
+        tx.execute(
+            "UPDATE tasks SET status='available', assignee=NULL, round=?1, updated_at=?2,
+                             block_reason=NULL, lease_expires_at=NULL, heartbeat_at=NULL,
+                             submitted_at=NULL, completed_at=NULL, completed_by=NULL
+             WHERE id=?3 AND status='completed'",
+            params![round, now, task.id],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE tasks SET round=?1, updated_at=?2 WHERE id=?3",
+            params![round, now, task.id],
+        )?;
+    }
+
+    let event_id = events::append(
+        &tx,
+        "TASK_APPENDED",
+        &actor.id,
+        "task",
+        &task.id,
+        json!({
+            "code": task.code,
+            "round": round,
+            "what": what,
+            "from": from,
+            "revived": revived,
+        }),
+    )?;
+
+    let mut recipients = vec![task.created_by.clone()];
+    if let Some(assignee) = &task.assignee {
+        recipients.push(assignee.clone());
+    }
+    recipients.extend(task.participants.iter().map(|p| p.agent_id.clone()));
+    if let Some(steward) = crate::steward::steward_id(&tx)? {
+        recipients.push(steward);
+    }
+    recipients.retain(|r| r != &actor.id);
+    recipients.sort();
+    recipients.dedup();
+    events::notify(&tx, event_id, &recipients)?;
+
+    let updated = get(&tx, &task.code)?;
+    tx.commit()?;
+    Ok(updated)
 }

@@ -330,6 +330,9 @@ fn verb_of(event_type: &str) -> &'static str {
         "DECISION_PROPOSED" => "提案",
         "DECISION_ACCEPTED" => "定案",
         "DECISION_REJECTED" => "否决",
+        "STEWARD_ASSIGNED" => "定主理人",
+        "FOCUS_SET" => "定目标",
+        "FOCUS_CLEARED" => "清目标",
         _ => "事件",
     }
 }
@@ -389,6 +392,22 @@ pub fn describe(conn: &Connection, event: &Event) -> String {
     }
     if let Some(subject) = payload.get("subject").and_then(Value::as_str) {
         extra.push(format!("「{subject}」"));
+    }
+    // 目标与主理人：事件本身没有任务号，正文才是重点
+    if event.event_type == "FOCUS_SET" {
+        if let Some(text) = payload.get("text").and_then(Value::as_str) {
+            extra.push(format!("「{text}」"));
+        }
+    }
+    if event.event_type == "FOCUS_CLEARED" {
+        if let Some(previous) = payload.get("previous").and_then(Value::as_str) {
+            extra.push(format!("原目标「{previous}」"));
+        }
+    }
+    if event.event_type == "STEWARD_ASSIGNED" {
+        if let Some(to) = payload.get("to").and_then(Value::as_str) {
+            extra.push(format!("→ {to}"));
+        }
     }
     if let Some(reason) = payload.get("reason").and_then(Value::as_str) {
         extra.push(format!("原因: {reason}"));

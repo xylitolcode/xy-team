@@ -14,9 +14,11 @@ mod messages;
 mod milestones;
 mod mode;
 mod notices;
+mod notes;
 mod pits;
 mod project;
 mod snapshot;
+mod steward;
 mod tasks;
 mod tui;
 mod update;
@@ -25,13 +27,16 @@ mod views;
 mod wait;
 
 use clap::Parser;
-use cli::{Cli, Command, DecisionCmd, EventCmd, Format, MilestoneCmd, ModeCmd, MsgCmd, PitCmd, TaskCmd, UpdateCmd};
+use cli::{
+    Cli, Command, DecisionCmd, EventCmd, FocusCmd, Format, MilestoneCmd, ModeCmd, MsgCmd, NoteCmd,
+    PitCmd, StewardCmd, TaskCmd, UpdateCmd,
+};
 use config::PROTOCOL_VERSION;
 use error::{AppError, ErrorCode, Result};
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use tasks::{Op, Task};
+use tasks::{Op, Task, APPEND_WARN_HINT};
 use util::now_ts;
 
 struct Report {
@@ -122,6 +127,12 @@ const ACCESS_ROWS: &[(&str, IdentityNeed, &str)] = &[
     ("task.delete", IdentityNeed::Required, "删卡要留墓碑"),
     ("task.depend", IdentityNeed::Required, "写依赖边"),
     ("task.undepend", IdentityNeed::Required, "删依赖边"),
+    ("task.beat", IdentityNeed::Required, "续租得证明卡在你手里"),
+    ("task.append", IdentityNeed::Required, "续轮要留是谁追加的"),
+    ("task.rounds", IdentityNeed::Optional, "轮次历史公开"),
+    ("task.note", IdentityNeed::Required, "备注要记在提的人头上"),
+    ("note.list", IdentityNeed::Optional, "待定性清单公开，谁都能看"),
+    ("note.triage", IdentityNeed::Required, "定性是编排动作"),
     ("milestone.create", IdentityNeed::Required, "开里程碑要留创建者"),
     ("milestone.list", IdentityNeed::Optional, "里程碑公开"),
     ("milestone.show", IdentityNeed::Optional, "里程碑公开"),
@@ -137,6 +148,14 @@ const ACCESS_ROWS: &[(&str, IdentityNeed, &str)] = &[
     ("decision.reject", IdentityNeed::Required, "否决要署名"),
     ("decision.list", IdentityNeed::Optional, "决策公开"),
     ("decision.export", IdentityNeed::Optional, "决策公开"),
+    ("focus", IdentityNeed::Optional, "当前目标公开，谁都能看"),
+    ("focus.set", IdentityNeed::Required, "定目标要署名"),
+    ("focus.clear", IdentityNeed::Required, "清目标要署名"),
+    ("steward", IdentityNeed::Optional, "主理人与目标公开"),
+    ("steward.take", IdentityNeed::Required, "接任主理人要记在谁头上"),
+    ("steward.transfer", IdentityNeed::Required, "换主理人是权限动作"),
+    ("tick", IdentityNeed::Required, "一轮调度，要主理人身份"),
+    ("board", IdentityNeed::Optional, "一屏简报公开，谁来都能先看这一屏"),
 ];
 
 /// 命令名，用来查表。粒度到子命令，因为 `task list` 不要身份、`task claim` 要
@@ -161,6 +180,20 @@ fn identity_name(cmd: &Command) -> String {
             _ => "mode",
         }
         .into(),
+        Command::Focus { action } => match action {
+            Some(FocusCmd::Set { .. }) => "focus.set",
+            Some(FocusCmd::Clear) => "focus.clear",
+            _ => "focus",
+        }
+        .into(),
+        Command::Steward { action } => match action {
+            Some(StewardCmd::Take { .. }) => "steward.take",
+            Some(StewardCmd::Transfer { .. }) => "steward.transfer",
+            _ => "steward",
+        }
+        .into(),
+        Command::Tick { .. } => "tick".into(),
+        Command::Board => "board".into(),
         Command::Off { .. } => "off".into(),
         Command::On => "on".into(),
         Command::Context { .. } => "context".into(),
@@ -202,8 +235,17 @@ fn identity_name(cmd: &Command) -> String {
             TaskCmd::Delete { .. } => "task.delete",
             TaskCmd::Depend { .. } => "task.depend",
             TaskCmd::Undepend { .. } => "task.undepend",
+            TaskCmd::Beat { .. } => "task.beat",
+            TaskCmd::Append { .. } => "task.append",
+            TaskCmd::Rounds { .. } => "task.rounds",
+            TaskCmd::Note { .. } => "task.note",
         }
         .into(),
+        Command::Note { cmd } => match cmd {
+            NoteCmd::Add { .. } => "task.note".into(),
+            NoteCmd::List { .. } => "note.list".into(),
+            NoteCmd::Triage { .. } => "note.triage".into(),
+        },
         Command::Milestone { cmd } => match cmd {
             MilestoneCmd::Create { .. } => "milestone.create",
             MilestoneCmd::List { .. } => "milestone.list",
@@ -242,6 +284,22 @@ fn identity_need(cmd: &Command) -> IdentityNeed {
 }
 
 fn main() {
+    // 为什么把 main 的活丢到线程里：Windows 给主线程的默认栈只有 1MB，
+    // 而 debug 构建里「解析参数 + 几十条命令的大 match」栈帧比 release 大一个量级，
+    // 加几组命令就会在启动时直接栈溢出——表现为连 `team --help` 都打不出来。
+    // 放到自己指定的栈上跑，调试版和发布版行为一致，也跟平台默认值脱钩。
+    const STACK: usize = 32 * 1024 * 1024;
+    let code = std::thread::Builder::new()
+        .name("team".to_string())
+        .stack_size(STACK)
+        .spawn(real_main)
+        .expect("起不来工作线程")
+        .join()
+        .unwrap_or(1);
+    std::process::exit(code);
+}
+
+fn real_main() -> i32 {
     let cli = Cli::parse();
 
     match run(&cli) {
@@ -260,8 +318,9 @@ fn main() {
             // batch 里有一段崩了，整串就不算成功：脚本按退出码判断时别被骗
             let failed = report.data.get("failed").and_then(Value::as_u64).unwrap_or(0);
             if matches!(cli.command, Command::Batch { .. }) && failed > 0 {
-                std::process::exit(1);
+                return 1;
             }
+            0
         }
         Err(err) => {
             match cli.format {
@@ -286,7 +345,7 @@ fn main() {
                     }
                 }
             }
-            std::process::exit(err.code.exit_code());
+            err.code.exit_code()
         }
     }
 }
@@ -696,16 +755,29 @@ fn is_mutating(cmd: &Command) -> bool {
                 | TaskCmd::Release { .. }
                 | TaskCmd::Depend { .. }
                 | TaskCmd::Undepend { .. }
+                | TaskCmd::Append { .. }
+                | TaskCmd::Note { .. }
         ),
+
         Command::Msg { cmd } => !matches!(cmd, MsgCmd::List { .. } | MsgCmd::Show { .. }),
         Command::Milestone { cmd } => {
             !matches!(cmd, MilestoneCmd::List { .. } | MilestoneCmd::Show { .. })
         }
         Command::Pit { cmd } => !matches!(cmd, PitCmd::List { .. } | PitCmd::Show { .. }),
+        Command::Note { cmd } => !matches!(cmd, NoteCmd::List { .. }),
         Command::Decision { cmd } => {
             !matches!(cmd, DecisionCmd::List { .. } | DecisionCmd::Export { .. })
         }
         Command::Mode { action } => matches!(action, Some(ModeCmd::Set { .. })),
+        Command::Focus { action } => matches!(
+            action,
+            Some(FocusCmd::Set { .. }) | Some(FocusCmd::Clear)
+        ),
+        Command::Steward { action } => {
+            matches!(action, Some(StewardCmd::Take { .. }) | Some(StewardCmd::Transfer { .. }))
+        }
+        // 一轮调度会回收租约、解阻塞，是写
+        Command::Tick { .. } => true,
         // 上下班会改看板的队友表，算写命令
         Command::Off { .. } | Command::On => true,
         _ => false,
@@ -778,12 +850,22 @@ fn write_label(cmd: &Command) -> Option<&'static str> {
             TaskCmd::Transfer { .. } => "task.transfer",
             TaskCmd::Depend { .. } => "task.depend",
             TaskCmd::Undepend { .. } => "task.undepend",
-            TaskCmd::List { .. }
+            TaskCmd::Append { .. } => "task.append",
+            TaskCmd::Note { .. } => "task.note",
+            // 心跳不带幂等键：它只是把时间顶住，重放一次没有副作用
+            TaskCmd::Beat { .. }
+            | TaskCmd::Rounds { .. }
+            | TaskCmd::List { .. }
             | TaskCmd::Available { .. }
             | TaskCmd::Deps { .. }
             | TaskCmd::Show { .. }
             | TaskCmd::Tree { .. } => return None,
         }),
+        Command::Note { cmd } => match cmd {
+            NoteCmd::Add { .. } => Some("note.add"),
+            NoteCmd::Triage { .. } => Some("note.triage"),
+            NoteCmd::List { .. } => None,
+        },
         Command::Milestone { cmd } => match cmd {
             MilestoneCmd::Create { .. } => Some("milestone.create"),
             MilestoneCmd::Lock { .. } => Some("milestone.lock"),
@@ -832,6 +914,8 @@ fn dispatch(cli: &Cli) -> Result<Report> {
         Command::Task { cmd } => cmd_task(cli, cmd),
         Command::Milestone { cmd } => cmd_milestone(cli, cmd),
         Command::Pit { cmd } => cmd_pit(cli, cmd),
+        Command::Note { cmd } => cmd_note(cli, cmd),
+
         Command::Msg { cmd } => cmd_msg(cli, cmd),
         Command::Event { cmd } => cmd_event(cli, cmd),
         Command::Inbox => cmd_inbox(cli),
@@ -839,6 +923,10 @@ fn dispatch(cli: &Cli) -> Result<Report> {
         Command::Import { input, mode, force } => cmd_import(cli, input, mode, *force),
         Command::Next => cmd_next(cli),
         Command::Mode { action } => cmd_mode(cli, action.as_ref()),
+        Command::Focus { action } => cmd_focus(cli, action.as_ref()),
+        Command::Steward { action } => cmd_steward(cli, action.as_ref()),
+        Command::Tick { dry_run } => cmd_tick(cli, *dry_run),
+        Command::Board => cmd_board(cli),
         Command::Off { reason } => cmd_off(cli, reason.as_deref()),
         Command::On => cmd_on(cli),
         Command::Context { task, budget } => cmd_context(cli, task.as_deref(), *budget),
@@ -1009,7 +1097,7 @@ fn cmd_join(
 
     let token_file = identity::token_path(&ctx.project_id, name)?;
     let text = format!(
-        "Agent: {} ({})\n平台: {}\n状态: {}\n角色: {}\n凭证: {}\n{}\n用法: team --agent {} <命令>  或  export TEAM_AGENT_ID={}",
+        "Agent: {} ({})\n平台: {}\n状态: {}\n角色: {}\n凭证: {}\n{}\n用法: team --agent {} <命令>  或  export TEAM_AGENT_ID={}\n首屏: 先 team board 看一眼——当前目标、谁卡着、待定性备注都在那一屏",
         agent.name,
         agent.id,
         agent.platform.clone().unwrap_or_else(|| "-".to_string()),
@@ -1496,6 +1584,62 @@ fn cmd_task(cli: &Cli, cmd: &TaskCmd) -> Result<Report> {
                 format!("{} 已转给 {} · 原因：{}（原负责人已收到通知）", t.code, to, reason),
                 &t,
             ))
+        }
+        TaskCmd::Beat { task } => {
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let t = tasks::beat(&mut conn, actor, task)?;
+            let until = t
+                .lease_expires_at
+                .map(|at| format!("租约{}", util::left(at)))
+                .unwrap_or_else(|| "租约已续上".to_string());
+            Ok(Report {
+                text: format!("{} {until}\n跑别的命令也算一次心跳，别忘了", t.code),
+                data: json!({ "task": t }),
+            })
+        }
+        TaskCmd::Append { task, what } => {
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let t = tasks::append(&mut conn, actor, task, what)?;
+            let mut text = format!(
+                "{} 第 {} 轮：{}\n当前状态 {} · 负责人 {}",
+                t.code,
+                t.round,
+                what.trim(),
+                t.status,
+                t.assignee_display()
+            );
+            if t.round > tasks::APPEND_WARN_ROUND {
+                text.push_str(&format!("\n这张卡已经 {} 轮了：{APPEND_WARN_HINT}", t.round));
+            }
+            Ok(Report { text, data: json!({ "task": t }) })
+        }
+        TaskCmd::Rounds { task } => {
+            let t = tasks::get(&conn, task)?;
+            let items = tasks::rounds(&conn, &t.id)?;
+            let mut lines = vec![format!("{} · {} · 第 {} 轮", t.code, t.title, t.round)];
+            for r in &items {
+                let mark = if r.status == "open" { "→" } else { " " };
+                lines.push(format!("{mark} R{} {}", r.round, r.what));
+                lines.push(format!(
+                    "      {}{}{}",
+                    util::fmt_utc(r.opened_at),
+                    r.opened_by.clone().map(|n| format!(" 由 {n} 开")).unwrap_or_default(),
+                    r.closed_at.map(|_| " · 已收尾").unwrap_or_default()
+                ));
+            }
+            Ok(Report { text: lines.join("\n"), data: json!({ "task": t, "rounds": items }) })
+        }
+        TaskCmd::Note { task, body } => {
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let body = read_body(body.as_deref(), "备注正文")?;
+            let note = notes::add(&mut conn, actor, task, &body)?;
+            Ok(Report {
+                text: format!(
+                    "备注 #{} 已记在 {} · {}\n它还等着定性（append / newtask / ignore）——不催人，但别当它不存在",
+                    note.short, note.task_code, note.body
+                ),
+                data: json!({ "note": note }),
+            })
         }
         TaskCmd::Depend { task, depends_on, dep_type } => {
             let actor = auth::require_identity(&identity, &ctx.project_id)?;
@@ -2346,6 +2490,451 @@ fn cmd_mode(cli: &Cli, action: Option<&ModeCmd>) -> Result<Report> {
     }
 }
 
+/// 当前目标：一句话「这一阶段在做什么」+ 一句话「怎么算完」。
+/// 它是编排的锚点——并行链越多，互等的组合越多，一次只推进一个目标，
+/// 死锁概率是乘法级下降。
+fn cmd_focus(cli: &Cli, action: Option<&FocusCmd>) -> Result<Report> {
+    let ctx = project_ctx(cli)?;
+    let mut conn = open_db(&ctx)?;
+
+    match action {
+        Some(FocusCmd::Set { text, acceptance }) => {
+            let identity = auth::authenticate_optional(&conn, &ctx.project_id, cli.agent.as_deref())?;
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let focus = steward::set_focus(&mut conn, actor, text, acceptance.as_deref())?;
+            Ok(Report {
+                text: focus_text(&focus),
+                data: json!({ "focus": focus }),
+            })
+        }
+        Some(FocusCmd::Clear) => {
+            let identity = auth::authenticate_optional(&conn, &ctx.project_id, cli.agent.as_deref())?;
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let cleared = steward::clear_focus(&mut conn, actor)?;
+            let had_focus = cleared.is_some();
+            let text = match &cleared {
+                Some(previous) => format!(
+                    "已清掉当前目标：{previous}\n\
+                     现在没有目标了。没有目标不等于自由，等于每张卡都得各自判断「要不要做」"
+                ),
+                None => "当前没有目标，不用清".to_string(),
+            };
+            Ok(Report {
+                text,
+                data: json!({ "cleared": had_focus, "previous": cleared }),
+            })
+        }
+        _ => {
+            let state = steward::state(&conn)?;
+            Ok(Report {
+                text: match &state.focus {
+                    Some(focus) => focus_text(focus),
+                    None => "当前目标：未设定\n\
+                             没有目标的并行协作迟早互相等：谁都觉得自己在做「当下最重要的事」。\n\
+                             定一个：team focus set \"这一阶段在做什么\" --accept \"怎么算完\""
+                        .to_string(),
+                },
+                data: json!({ "focus": state.focus }),
+            })
+        }
+    }
+}
+
+fn focus_text(focus: &steward::Focus) -> String {
+    let mut text = format!("当前目标：{}", focus.text);
+    match &focus.acceptance {
+        Some(accept) => text.push_str(&format!("\n验收：{accept}")),
+        None => text.push_str("\n验收：（没写。没写验收的目标，做完也说不清算不算完）"),
+    }
+    if let Some(name) = &focus.set_by_name {
+        text.push_str(&format!("\n设定：{name}"));
+        if let Some(at) = focus.set_at {
+            text.push_str(&format!(" · {}", util::ago(at)));
+        }
+    }
+    text
+}
+
+/// 项目主理人：定目标、编排任务、断死锁。不写代码、不审代码。
+///
+/// 它不是门卫——Agent 之间照旧互派任务，用户照旧直连干活的人。
+/// 它只是那个「图上所有人都能看、只有他能改」的人。
+fn cmd_steward(cli: &Cli, action: Option<&StewardCmd>) -> Result<Report> {
+    let ctx = project_ctx(cli)?;
+    let mut conn = open_db(&ctx)?;
+
+    match action {
+        Some(StewardCmd::Take { reason }) => {
+            let identity = auth::authenticate_optional(&conn, &ctx.project_id, cli.agent.as_deref())?;
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let agent = steward::take(&mut conn, actor, reason.as_deref())?;
+            Ok(Report {
+                text: format!(
+                    "{} 接任项目主理人\n\
+                     能做的：定当前目标、改派、取消、调优先级、跑 team tick\n\
+                     不做的：写代码、验收别人的卡——验收不可逆，编排可逆，两件事不交给同一个人",
+                    agents::display_identity(&agent.name, agent.platform.as_deref())
+                ),
+                data: json!({ "steward": agent }),
+            })
+        }
+        Some(StewardCmd::Transfer { to, reason }) => {
+            let identity = auth::authenticate_optional(&conn, &ctx.project_id, cli.agent.as_deref())?;
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let agent = steward::transfer(&mut conn, actor, to, reason)?;
+            Ok(Report {
+                text: format!(
+                    "主理人已交给 {} · 原因：{reason}（原主理人与接手人都已收到通知）",
+                    agents::display_identity(&agent.name, agent.platform.as_deref())
+                ),
+                data: json!({ "steward": agent }),
+            })
+        }
+        _ => {
+            let state = steward::state(&conn)?;
+            let mut text = match &state.agent {
+                Some(agent) => {
+                    let mut line = format!(
+                        "主理人：{}",
+                        agents::display_identity(&agent.name, agent.platform.as_deref())
+                    );
+                    if let Some(since) = state.since {
+                        line.push_str(&format!("（{}接任）", util::ago(since)));
+                    }
+                    line
+                }
+                None => "主理人：未任命\n\
+                         human 用 team steward take 指定一个人负责编排；没人时项目照跑，\
+                         但互等只能靠人肉发现"
+                    .to_string(),
+            };
+            text.push('\n');
+            text.push_str(&match &state.focus {
+                Some(focus) => focus_text(focus),
+                None => "当前目标：未设定".to_string(),
+            });
+            Ok(Report {
+                text,
+                data: json!({ "steward": state.agent, "since": state.since, "focus": state.focus }),
+            })
+        }
+    }
+}
+
+/// 一轮调度。只做机械判断，需要人拍板的一律只报告。
+fn cmd_tick(cli: &Cli, dry_run: bool) -> Result<Report> {
+    let ctx = project_ctx(cli)?;
+    let mut conn = open_db(&ctx)?;
+    let identity = auth::authenticate_optional(&conn, &ctx.project_id, cli.agent.as_deref())?;
+    let actor = auth::require_identity(&identity, &ctx.project_id)?;
+    let tick = steward::tick(&mut conn, actor, dry_run)?;
+
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(if dry_run {
+        "tick（演练，不落库）".to_string()
+    } else {
+        "tick（已落库）".to_string()
+    });
+
+    if tick.reclaimed.is_empty() {
+        lines.push("僵尸持有者：无".to_string());
+    } else {
+        lines.push(format!("回收僵尸持有者 {} 张", tick.reclaimed.len()));
+        for r in &tick.reclaimed {
+            lines.push(format!(
+                "  {} {} · {} · 过期 {} · 原状态 {}",
+                r.code,
+                r.title,
+                r.owner.clone().unwrap_or_else(|| "无负责人".into()),
+                util::span(r.overdue_secs),
+                r.from_status
+            ));
+        }
+    }
+
+    if !tick.unblocked.is_empty() {
+        lines.push(format!("依赖已完成，解开阻塞 {} 张", tick.unblocked.len()));
+        for u in &tick.unblocked {
+            lines.push(format!(
+                "  {} {} · 回到 {} 名下",
+                u.code,
+                u.title,
+                u.to_owner.clone().unwrap_or_else(|| "待认领".into())
+            ));
+        }
+    }
+
+    if !tick.stale_blocked.is_empty() {
+        lines.push(format!(
+            "需要裁决 {} 张（阻塞超 {} 分钟，且没有登记依赖）",
+            tick.stale_blocked.len(),
+            steward::WAIT_ESCALATE_MINUTES
+        ));
+        for s in &tick.stale_blocked {
+            lines.push(format!(
+                "  {} {} · 阻塞 {} · {}",
+                s.code,
+                s.title,
+                util::span(s.blocked_secs),
+                s.owner.clone().unwrap_or_else(|| "无负责人".into())
+            ));
+            if let Some(reason) = &s.reason {
+                lines.push(format!("     原因: {reason}"));
+            }
+        }
+        lines.push("  这几个得有人判：改派 / 拆卡 / 降级，别让它一直挂着。".to_string());
+    }
+
+    if !tick.mutual_waits.is_empty() {
+        lines.push(format!("互等：{}", tick.mutual_waits.join("、")));
+        lines.push("  两边都停在对对方的一句话上。谁先回一条，僵局就破了。".to_string());
+    }
+
+    match &tick.focus {
+        Some(text) => lines.push(format!("当前目标：{text}")),
+        None => lines.push("当前目标：未设定（并行链没有锚点，先定一个）".to_string()),
+    }
+
+    if !tick.ready.is_empty() {
+        let shown = tick.ready.iter().take(8).cloned().collect::<Vec<_>>().join(" ");
+        lines.push(format!("现在就能领 {} 张：{}", tick.ready.len(), shown));
+    }
+
+    Ok(Report {
+        text: lines.join("\n"),
+        data: serde_json::to_value(&tick).unwrap_or(Value::Null),
+    })
+}
+
+/// 备注：记下来、列出来、定性。三个动作都不改任务状态——
+/// 备注是"等定性的一句话"，不是任务。
+fn cmd_note(cli: &Cli, cmd: &NoteCmd) -> Result<Report> {
+    let ctx = project_ctx(cli)?;
+    let mut conn = open_db(&ctx)?;
+
+    match cmd {
+        NoteCmd::Add { task, body } => {
+            let identity = auth::authenticate_optional(&conn, &ctx.project_id, cli.agent.as_deref())?;
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let body = read_body(body.as_deref(), "备注正文")?;
+            let note = notes::add(&mut conn, actor, task, &body)?;
+            Ok(Report {
+                text: format!(
+                    "备注 #{} 已记在 {} · {}\n它还等着定性（append / newtask / ignore）——不催人，但别当它不存在",
+                    note.short, note.task_code, note.body
+                ),
+                data: json!({ "note": note }),
+            })
+        }
+        NoteCmd::List { status, task } => {
+            let items = notes::list(&conn, status, task.as_deref())?;
+            if items.is_empty() {
+                let text = if status == "pending" {
+                    "没有待定性的备注".to_string()
+                } else {
+                    format!("没有 {status} 状态的备注")
+                };
+                return Ok(Report { text, data: json!({ "notes": [] }) });
+            }
+            let mut lines = vec![format!("{} 条备注", items.len())];
+            for n in &items {
+                let tag = match (&n.verdict, n.status.as_str()) {
+                    (Some(v), "triaged") => format!("[{v}]"),
+                    _ => "[待定性]".to_string(),
+                };
+                lines.push(format!("  {} {tag} {} · {}", n.short, n.task_code, n.body));
+                lines.push(format!(
+                    "      {}{}",
+                    n.author_name.clone().unwrap_or_else(|| "-".into()),
+                    n.verdict_note
+                        .clone()
+                        .filter(|v| !v.is_empty())
+                        .map(|v| format!(" · 结论：{v}"))
+                        .unwrap_or_default()
+                ));
+            }
+            Ok(Report {
+                text: lines.join("\n"),
+                data: json!({ "notes": items }),
+            })
+        }
+        NoteCmd::Triage { note, verdict, note_text } => {
+            let identity = auth::authenticate_optional(&conn, &ctx.project_id, cli.agent.as_deref())?;
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let n = notes::triage(
+                &mut conn,
+                actor,
+                note,
+                verdict,
+                note_text.as_deref().unwrap_or(""),
+            )?;
+            let next = match verdict.as_str() {
+                "append" => format!(
+                    "下一步：team task append {} --what \"...\"，把这句话翻译成这一轮的要求",
+                    n.task_code
+                ),
+                "newtask" => "下一步：team task create \"...\" 另开一张".to_string(),
+                _ => "不用动，它只是被记下来了".to_string(),
+            };
+            Ok(Report {
+                text: format!("备注 #{} 定性为 {verdict}\n{next}", n.short),
+                data: json!({ "note": n }),
+            })
+        }
+    }
+}
+
+/// 一屏简报：进来先看这一屏，比翻十个命令快。
+/// 只读，不拦截任何人——它是「现在项目什么样」，不是「你该干什么」。
+fn cmd_board(cli: &Cli) -> Result<Report> {
+    let ctx = project_ctx(cli)?;
+    let conn = open_db(&ctx)?;
+    let now = now_ts();
+    let state = steward::state(&conn)?;
+
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(format!("项目 {}", ctx.project_name));
+    lines.push(match &state.agent {
+        Some(agent) => format!(
+            "主理人 {}（team steward 看详情）",
+            agents::display_identity(&agent.name, agent.platform.as_deref())
+        ),
+        None => "主理人：未任命（human 用 team steward take 指定）".to_string(),
+    });
+    lines.push(match &state.focus {
+        Some(focus) => match &focus.acceptance {
+            Some(accept) => format!("当前目标：{} · 验收：{accept}", focus.text),
+            None => format!("当前目标：{} · 验收未写", focus.text),
+        },
+        None => "当前目标：未设定（没有目标时，「什么该做」只能各自猜）".to_string(),
+    });
+
+    // 计数
+    let count = |sql: &str| -> Result<i64> { Ok(conn.query_row(sql, [], |r| r.get(0))?) };
+    let active = count(
+        "SELECT COUNT(*) FROM tasks WHERE status IN ('claimed', 'in_progress')",
+    )?;
+    let blocked = count("SELECT COUNT(*) FROM tasks WHERE status = 'blocked'")?;
+    let review = count("SELECT COUNT(*) FROM tasks WHERE status IN ('submitted', 'reviewing')")?;
+    let ready = count(
+        "SELECT COUNT(*) FROM tasks t WHERE t.status = 'available'
+           AND NOT EXISTS (
+             SELECT 1 FROM task_dependencies d JOIN tasks up ON up.id = d.depends_on
+              WHERE d.task_id = t.id AND d.dependency_type = 'hard'
+                AND up.status NOT IN ('completed', 'cancelled'))",
+    )?;
+    lines.push(format!("进行中 {active} · 可领 {ready} · 阻塞 {blocked} · 待验收 {review}"));
+
+    // 异常：这三类都是「没人喊，但确实卡住了」
+    let mut stmt = conn.prepare(
+        "SELECT t.code, t.title, (SELECT name FROM agents WHERE agents.id = t.assignee),
+                t.lease_expires_at
+           FROM tasks t
+          WHERE t.lease_expires_at IS NOT NULL AND t.lease_expires_at <= ?1
+            AND t.status IN ('claimed', 'in_progress')
+          ORDER BY t.lease_expires_at LIMIT 5",
+    )?;
+    let stale_leases = stmt
+        .query_map(rusqlite::params![now], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut stmt = conn.prepare(
+        "SELECT t.code, t.title, (SELECT name FROM agents WHERE agents.id = t.assignee)
+           FROM tasks t
+          WHERE t.status = 'blocked' AND t.updated_at <= ?1
+          ORDER BY t.updated_at LIMIT 5",
+    )?;
+    let long_blocked = stmt
+        .query_map(rusqlite::params![now - steward::WAIT_ESCALATE_MINUTES * 60], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let threads = views::open_threads_all(&conn)?;
+    let waits = views::mutual_waits_all(&threads);
+
+    if stale_leases.is_empty() && long_blocked.is_empty() && waits.is_empty() {
+        lines.push("异常：无".to_string());
+    } else {
+        lines.push("异常:".to_string());
+        for (code, title, owner, expires) in &stale_leases {
+            lines.push(format!(
+                "  · 租约过期 {code} {title}（{}，过期 {}）——跑 team tick 回收",
+                owner.clone().unwrap_or_else(|| "无负责人".into()),
+                util::span(now - expires)
+            ));
+        }
+        for (code, title, owner) in &long_blocked {
+            lines.push(format!(
+                "  · 长时间阻塞 {code} {title}（{}）——改派 / 拆卡 / 降级，得有人判",
+                owner.clone().unwrap_or_else(|| "无负责人".into())
+            ));
+        }
+        for (a, b) in &waits {
+            lines.push(format!("  · 互等 {a} ↔ {b}：两边都在等对方回话，谁都不动"));
+        }
+    }
+
+    // 待定性备注
+    let pending = notes::list(&conn, "pending", None)?;
+    if pending.is_empty() {
+        lines.push("待定性备注：无".to_string());
+    } else {
+        lines.push(format!("待定性备注 {} 条:", pending.len()));
+        for n in pending.iter().take(5) {
+            lines.push(format!(
+                "  · #{} {} {}（{}）",
+                n.short,
+                n.task_code,
+                n.body,
+                n.author_name.clone().unwrap_or_else(|| "-".into())
+            ));
+        }
+        if pending.len() > 5 {
+            lines.push(format!("  还有 {} 条，team note list 看全", pending.len() - 5));
+        }
+    }
+
+    lines.push(
+        "规约：改需求用 team task append；临时要求用 team task note 记一句；\
+         卡住了先 team tick 看一眼，别干等"
+            .to_string(),
+    );
+
+    Ok(Report {
+        text: lines.join("\n"),
+        data: json!({
+            "steward": state.agent,
+            "focus": state.focus,
+            "counts": {
+                "active": active,
+                "ready": ready,
+                "blocked": blocked,
+                "reviewing": review,
+            },
+            "stale_leases": stale_leases.iter().map(|(code, title, owner, expires)| json!({
+                "code": code, "title": title, "owner": owner, "overdue_secs": now - expires
+            })).collect::<Vec<_>>(),
+            "long_blocked": long_blocked.iter().map(|(code, title, owner)| json!({
+                "code": code, "title": title, "owner": owner
+            })).collect::<Vec<_>>(),
+            "mutual_waits": waits.iter().map(|(a, b)| json!({"a": a, "b": b})).collect::<Vec<_>>(),
+            "notes_pending": pending,
+        }),
+    })
+}
+
 /// 下班：把「别给我派活」这件事落到库里，而不是留在聊天记录里。
 fn cmd_off(cli: &Cli, reason: Option<&str>) -> Result<Report> {
     let ctx = project_ctx(cli)?;
@@ -2837,3 +3426,5 @@ fn cmd_wait(
         }),
     })
 }
+
+

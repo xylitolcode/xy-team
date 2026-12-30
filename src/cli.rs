@@ -94,6 +94,12 @@ pub enum Command {
         cmd: MilestoneCmd,
     },
 
+    /// 临时需求备注：等主理人定性为追加 / 另开 / 不管
+    Note {
+        #[command(subcommand)]
+        cmd: NoteCmd,
+    },
+
     /// 项目坑：全员共享的踩坑记录
     Pit {
         #[command(subcommand)]
@@ -156,6 +162,28 @@ pub enum Command {
 
     /// 推荐下一步该干什么（只给建议）
     Next,
+
+    /// 一屏简报：当前目标、进行中、异常、待定性备注。人和 Agent 都看这一屏
+    Board,
+
+    /// 当前目标：一句话说清这一阶段在干什么。只有主理人 / human 能改
+    Focus {
+        #[command(subcommand)]
+        action: Option<FocusCmd>,
+    },
+
+    /// 项目主理人：定目标、编排任务、断死锁。不写代码、不审代码
+    Steward {
+        #[command(subcommand)]
+        action: Option<StewardCmd>,
+    },
+
+    /// 跑一轮调度：回收僵尸持有者、解开依赖已完成的阻塞。主理人身份
+    Tick {
+        /// 只说会做什么，不落库
+        #[arg(long)]
+        dry_run: bool,
+    },
 
     /// 工作模式：并发 / 接力 / 单人，默认 auto 现算。软约束，只改默认值与提示
     Mode {
@@ -454,6 +482,24 @@ pub enum TaskCmd {
     },
     /// 释放认领（只对已认领、还没开工的任务有效；开工后要换人用 transfer）
     Release { task: String },
+    /// 续租：长任务久未碰账本时用它顶住领取租约，别被判成僵尸持有者
+    Beat { task: String },
+    /// 追加一轮：活干完了要改，在原卡下继续，不另开一张
+    Append {
+        task: String,
+        /// 这一轮要做什么。会写进轮次记录，必须说清楚
+        #[arg(long)]
+        what: String,
+    },
+    /// 看这张卡的轮次历史
+    Rounds { task: String },
+    /// 记一条临时需求：用户顺口提的、还没想好怎么归，先挂在这张卡上
+    Note {
+        task: String,
+        /// 备注正文（200 字以内）；不给则从 stdin 读
+        #[arg(long)]
+        body: Option<String>,
+    },
     /// 转让任务：把负责人换成别人。已开工也能转，必须写原因
     Transfer {
         task: String,
@@ -538,6 +584,73 @@ pub enum PitCmd {
     Resolve { pit: String },
     /// 坑又冒出来了，重新打开
     Reopen { pit: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NoteCmd {
+    /// 记一条临时需求（同 `task note`）
+    Add {
+        task: String,
+        /// 备注正文；不给则从 stdin 读
+        #[arg(long)]
+        body: Option<String>,
+    },
+    /// 列备注：默认只看待定性的
+    List {
+        /// pending / triaged / all
+        #[arg(long, default_value = "pending")]
+        status: String,
+        /// 只看某张卡上的
+        #[arg(long, value_name = "TASK")]
+        task: Option<String>,
+    },
+    /// 定性：append（追加到这张卡）/ newtask（另开）/ ignore（不用管）
+    Triage {
+        /// 备注短码，或 id 前缀
+        note: String,
+        /// append / newtask / ignore
+        verdict: String,
+        /// 一句结论，写进备注
+        #[arg(long = "as", value_name = "TEXT")]
+        note_text: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FocusCmd {
+    /// 显示当前目标（同 `team focus`）
+    Show,
+    /// 设定当前目标
+    Set {
+        /// 一句话：这一阶段在做什么
+        text: String,
+        /// 一句话：怎么算完。没有验收标准的目标等于没定
+        #[arg(long = "accept", value_name = "TEXT")]
+        acceptance: Option<String>,
+    },
+    /// 清掉当前目标
+    Clear,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StewardCmd {
+    /// 显示主理人与当前目标（同 `team steward`）
+    Show,
+    /// 接任主理人：没任命时由 human 起步，已有人时只有 human 能顶替
+    Take {
+        /// 为什么换人，写进事件流
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// 把主理人交给别人：当前主理人或 human 可执行
+    Transfer {
+        /// 接手的人（Agent 名称）
+        #[arg(long)]
+        to: String,
+        /// 为什么换人（必填）
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]

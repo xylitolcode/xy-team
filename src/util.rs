@@ -44,6 +44,27 @@ pub fn ago(ts: i64) -> String {
     }
 }
 
+/// 时间跨度的人话：`12m` / `3h` / `2d`。只给数字加单位，不带方向。
+pub fn span(secs: i64) -> String {
+    match secs {
+        ..=59 => format!("{}s", secs.max(0)),
+        60..=3599 => format!("{}m", secs / 60),
+        3600..=86399 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86400),
+    }
+}
+
+/// 距某个未来时刻还有多久：`还剩 12m` / `已过期 3m`。
+/// 租约展示用——到期时间不翻译成人话，Agent 就得自己做减法。
+pub fn left(ts: i64) -> String {
+    let delta = ts - now_ts();
+    if delta <= 0 {
+        format!("已过期 {}", span(-delta))
+    } else {
+        format!("还剩 {}", span(delta))
+    }
+}
+
 /// Unix 秒 → `2026-12-10 12:03 UTC`。不引时区库，生成的文档统一标 UTC。
 pub fn fmt_utc(ts: i64) -> String {
     let days = ts.div_euclid(86_400);

@@ -13,11 +13,13 @@ const EXPECTED_TABLES: &[&str] = &[
     "idempotency",
     "messages",
     "milestones",
+    "notes",
     "notifications",
     "pits",
     "projects",
     "task_dependencies",
     "task_participants",
+    "task_rounds",
     "tasks",
 ];
 

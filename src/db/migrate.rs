@@ -14,6 +14,8 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (8, include_str!("../../migrations/0008_project_mode.sql")),
     (9, include_str!("../../migrations/0009_agent_duty.sql")),
     (10, include_str!("../../migrations/0010_message_closed_loop.sql")),
+    (11, include_str!("../../migrations/0011_steward.sql")),
+    (12, include_str!("../../migrations/0012_rounds_notes.sql")),
 ];
 
 #[derive(Debug, Clone)]
@@ -112,8 +114,9 @@ mod tests {
     fn v10_backfills_closed_at_only_for_settled_rows() {
         let mut conn = seeded_v9();
         let report = migrate(&mut conn).unwrap();
-        assert_eq!(report.to, 10);
-        assert_eq!(report.applied, vec![10]);
+        // 只断言「从 v9 起步必然先应用 10」，后面再加迁移不该让这条用例失效
+        assert_eq!(report.to, latest_version());
+        assert_eq!(report.applied.first(), Some(&10));
 
         assert_eq!(
             opt_i64(&conn, "SELECT closed_at FROM messages WHERE id = 'm1'"),
@@ -141,11 +144,53 @@ mod tests {
     }
 
     #[test]
-    fn migration_is_idempotent_at_v10() {
+    fn migration_is_idempotent_at_latest() {
         let mut conn = seeded_v9();
         migrate(&mut conn).unwrap();
         let again = migrate(&mut conn).unwrap();
         assert!(again.applied.is_empty(), "已经是最新版就什么也不做");
-        assert_eq!(again.to, 10);
+        assert_eq!(again.to, latest_version());
+    }
+
+    /// 老库里的任务没有租约：升级不能凭空给它们加上到期时间，
+    /// 否则升级那一刻所有在手任务都会被判成「僵尸持有者」而批量回收。
+    #[test]
+    fn v11_leaves_existing_tasks_without_lease() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (version, sql) in MIGRATIONS {
+            if *version > 10 {
+                break;
+            }
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 10i64).unwrap();
+        conn.execute(
+            "INSERT INTO agents (id, name, role, capabilities, status, token_hash, last_seen_at, created_at)
+             VALUES ('a1', 'a1', NULL, '[]', 'idle', 'h1', 0, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tasks (id, code, title, status, assignee, created_by, created_at, updated_at)
+             VALUES ('t1', 'TASK-001', '老卡', 'in_progress', 'a1', 'a1', 0, 0)",
+            [],
+        )
+        .unwrap();
+
+        let report = migrate(&mut conn).unwrap();
+        assert_eq!(report.to, latest_version());
+        assert_eq!(report.applied.first(), Some(&11));
+
+        assert_eq!(
+            opt_i64(&conn, "SELECT lease_expires_at FROM tasks WHERE id = 't1'"),
+            None,
+            "老任务不该在升级时被塞进租约"
+        );
+        assert_eq!(
+            conn.query_row("SELECT steward_agent_id FROM projects", [], |r| r.get::<_, Option<String>>(0))
+                .unwrap_or(None),
+            None,
+            "升级后主理人仍然是未任命"
+        );
     }
 }
