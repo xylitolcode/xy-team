@@ -2,7 +2,7 @@
 
 # xy-team · 任务看板
 
-自动生成于 2026-12-31 03:04 UTC · 数据源 `.agent-team/state/team.db`
+自动生成于 2026-12-31 03:07 UTC · 数据源 `.agent-team/state/team.db`
 
 > 这个文件由 `team` CLI 生成，改它没用：任何写命令都会整份重写。
 > 要动任务请用 `team task ...`，看板会跟着更新。
@@ -36,7 +36,7 @@
 
 | 名字 | 平台 | 角色 | 状态 | 最近活跃 |
 |:--|:--|:--|:--|--:|
-| human | — | human | idle | 8m 前 |
+| human | — | human | idle | 1m 前 |
 | main-agent | — | backend | offline | 20d 前 |
 | 老金 | — | human | offline | 22h 前 |
 
