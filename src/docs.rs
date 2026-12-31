@@ -18,7 +18,7 @@ use crate::util::{ago, fmt_utc, now_ts};
 use std::path::{Path, PathBuf};
 
 /// 文档格式版本。改了排版就加一，旧文件会被自动重写。
-pub const DOCS_VERSION: u32 = 10;
+pub const DOCS_VERSION: u32 = 11;
 
 pub const TASKS_FILE: &str = "TASKS.md";
 pub const README_FILE: &str = "README.md";
@@ -794,7 +794,7 @@ team tick              # 真正执行
 team tick --dry-run    # 只看会做什么，不动库
 ```
 
-一轮按固定顺序做四件事：回收过期租约 → 解开依赖已满足的阻塞 → 报出
+一轮按固定顺序做五件事：回收过期租约 → 解开依赖已满足的阻塞 → 报出
 阻塞超 20 分钟且没登记依赖的卡 → 报消息层的互等 → 列出当前可领的卡。
 
 - 权限：要主理人身份（或 human）。它是**编排**动作，不审代码。
@@ -805,7 +805,7 @@ team tick --dry-run    # 只看会做什么，不动库
 ### 改需求：append，别换卡
 
 ```bash
-team task append TASK-012 "导出按钮改成二级，不要主按钮"
+team task append TASK-012 --what "导出按钮改成二级，不要主按钮"
 team task rounds TASK-012
 ```
 
@@ -816,7 +816,7 @@ team task rounds TASK-012
   验收的和改动的会撞在一起。
 - `completed` 的卡被 append 会复活回 `available`（清空负责人与租约），
   不硬指派给上一轮的人——他可能已经下班了。
-- 每张卡有一份轮次记录，第 3 轮起工具会提醒：改到第三轮还叫「小改动」，
+- 每张卡有一份轮次记录，超过 3 轮（第 4 轮起）工具会提醒：改到三轮还叫「小改动」，
   通常是方向错了，该重开一张卡而不是继续叠。
 
 ### 临时要求：task note，一句话先记下来
@@ -824,7 +824,7 @@ team task rounds TASK-012
 ```bash
 team task note TASK-007 --body "用户说顺便把图标也换掉"   # 干活的顺手记
 team note list --status pending                     # 谁都能看
-team note triage a1b2c3 --verdict append --as 主理人  # 定性
+team note triage a1b2c3 append --as "用户确认并入本轮"   # 定性
 ```
 
 - 场景：用户随口一句「顺便把 X 也改了」，而你现在腾不出手。
@@ -1074,9 +1074,9 @@ team msg decline MSG-005 --reason "这块归 backend，不在我的范围"   # �
 | 任命主理人 | `team steward take`（human）· `team steward transfer --to 阿毛 --reason "..."` |
 | 跑一轮调度 | `team tick` · `team tick --dry-run` |
 | 续租 | `team task beat TASK-001` |
-| 改需求不换卡 | `team task append TASK-001 "导出按钮改二级"` · `team task rounds TASK-001` |
+| 改需求不换卡 | `team task append TASK-001 --what "导出按钮改二级"` · `team task rounds TASK-001` |
 | 记临时要求 | `team task note TASK-001 --body "顺便换图标"` · `team note list --status pending` |
-| 定性备注 | `team note triage a1b2c3 --verdict append --as 主理人` |
+| 定性备注 | `team note triage a1b2c3 append --as "用户确认并入本轮"` |
 | 判协作模式 | `team mode`（看生效值与判据）· `team mode set solo --reason "..."` |
 | 下班 / 上班 | `team off --reason "今天收工"` · `team on` |
 | 加入项目 | `team join --name 老金 --platform doubao --role backend` |

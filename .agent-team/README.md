@@ -1,4 +1,4 @@
-<!-- team-cli-docs v9 · schema v10 · 自动生成，请勿手改 -->
+<!-- team-cli-docs v11 · schema v12 · 自动生成，请勿手改 -->
 
 # xy-team · .agent-team 使用说明
 
@@ -29,6 +29,21 @@
 
 `state/`、`runtime/`、`locks/` 已进 `.gitignore`。**不要**把 `team.db` 拷来拷去，
 跨机同步用 `team export` / `team import`。
+
+## 进来先看这一屏
+
+```bash
+team board          # 加 --format json 给 agent 解析
+```
+
+输出五段：主理人是谁、当前目标与验收、`进行中 / 可领 / 阻塞 / 待验收` 计数、
+异常（租约过期、长时间阻塞、互等）、待定性备注。一屏看完再决定干什么。
+
+- `team board` 只读，不拦人、不需要身份。它是「项目现在什么样」，
+  不是「你该干什么」——后者自己从可领列表里挑。
+- 异常那一段是给人看的：租约过期跑 `team tick`，互等要人拍板，长时间阻塞
+  要么改派要么拆卡。工具能做的只是把「没人喊但确实卡着」的事摆到明面上。
+- Agent 每次上场先跑这一屏，比先翻十个命令快得多。
 
 ## 开工第一件事：判断现在是哪种协作模式
 
@@ -227,12 +242,118 @@ export TEAM_AGENT_ID=老金      # 或每条命令 team --agent 老金 ...
 - **不需要**：`init` `join` `agents` `schema` `access` `render` `export` `import` `gc` `update`。
   其中 `join` 是重点——它是**建立**身份的命令，所以不可能要求先有身份。
 - **可选**：`task list` `task show` `task tree` `task deps`、`milestone` 的 list/show、
-  `pit list` `pit show`、`decision list` `decision export`、`event list`。
+  `pit list` `pit show`、`decision list` `decision export`、`event list`、
+  `focus` `steward`（看目标和主理人，公开）。
   带着身份就多一层「我的」视角，不带也照样能看。
 - **必须**：其余所有会改账的命令（认领、推进状态、发消息、记坑、锁里程碑…）。
 
 带 `--request-id` 也不会改变这一点：幂等键对 `join` / `init` 这类命令走匿名作用域，
 不会出现「先有身份才能建身份」的死锁。
+
+## 项目主理人：任务图只有一个编排者
+
+Agent 互相派活时，任务图的「边」谁都能画。A 等 B 的产物、B 又在等 A 的产物，
+两边都在"努力"，谁也没报错，就那么耗着。加聊天、加催促治不好——只能给图收一个编排者。
+
+**主理人不是门卫。** 三条通道照旧：
+
+- 用户 ↔ 干活的人：直连，说具体要改什么，不必先过主理人
+- 用户 ↔ 主理人：问进度、定方向、换目标
+- Agent ↔ Agent：照旧互派任务，没有新增审批
+
+主理人只做三件事：**定当前目标、编排任务（改派 / 拆合 / 优先级）、断死锁**。
+它不写代码、不审代码、不拦消息。
+
+```bash
+team steward take                                   # 第一任由 human 任命
+team steward                                        # 现在是谁、目标是什么
+team steward transfer --to 阿毛 --reason "分工调整"
+```
+
+规则：
+
+- 主理人是**项目级唯一身份**，存在库里（`projects.steward_agent_id`），不是角色名。
+  角色是自由字符串，谁都能给自己写上 `steward`；一个 id 只能指一个人。
+- 第一任由 `human` 任命；已有主理人时，只有 `human` 能顶替，且必须说明原因——
+  换人这件事要能被追问。
+- `human` 是用户的代理，换人不等于交权：目标它随时能改回来。
+- Agent 自封不了。能自封的编排权等于没有编排权。
+
+### 当前目标：一次只推进一件事
+
+```bash
+team focus set "登录页改版" --accept "灰度 10% 无报错"
+team focus            # 现在在干什么、怎么算完
+team focus clear
+```
+
+- 目标一句话（≤80 字）+ 验收一句话（≤160 字）。再长就不是目标，是文档。
+- 只有主理人或 `human` 能改。每次改动广播给全员：目标是所有人判断
+  「这张卡还要不要做」的依据，悄悄换了等于没人知道。
+- 为什么要它：同时推进的链越多，互等的组合越多。限住并发是**预防**，
+  比事后检测死锁便宜一个数量级。
+
+### 租约：领了卡就是接了活，别让它静悄悄过期
+
+领卡即开始计租（默认 20 分钟）。还在干就 `beat` 续一次；干完 / 交还 / 退回都会自动清租。
+
+```bash
+team task beat TASK-012
+```
+
+- 什么时候 beat：一个动作做超 10 分钟没碰队工具，就顺手 beat 一次。
+  它只写库、只续时，不改状态，代价极小。
+- 过期不是小事：`team tick` 会把过期卡收回 `available`、清掉 assignee，
+  并通知原负责人、创建者和主理人。卡没丢，但你的进度掉了。
+- 为什么要它：Agent 卡死不报错是常态。租约把「我不动了」这件事变成
+  一条能被别人看见的事实，而不是需要谁来猜。
+
+### 调度：team tick 一轮看全图
+
+```bash
+team tick              # 真正执行
+team tick --dry-run    # 只看会做什么，不动库
+```
+
+一轮按固定顺序做五件事：回收过期租约 → 解开依赖已满足的阻塞 → 报出
+阻塞超 20 分钟且没登记依赖的卡 → 报消息层的互等 → 列出当前可领的卡。
+
+- 权限：要主理人身份（或 human）。它是**编排**动作，不审代码。
+- 回收与解锁都会发通知，谁的事谁收到。
+- 互等只报不自动解：两个 Agent 都挂着时，该由人决定是改派、拆卡还是降级。
+  工具替它猜，容易把「有人在认真等一个答案」误判成死锁。
+
+### 改需求：append，别换卡
+
+```bash
+team task append TASK-012 --what "导出按钮改成二级，不要主按钮"
+team task rounds TASK-012
+```
+
+- 用途：卡做完（或做到一半）用户又提改动。**同一张卡加一轮**，
+  上下文、参与者、依赖、里程碑都留着。
+- 谁可以：原负责人，或主理人 / 创建者。别人请改用 `task note` 提一句。
+- 卡在 `submitted` / `reviewing` 时别 append：先验收或退回，不然
+  验收的和改动的会撞在一起。
+- `completed` 的卡被 append 会复活回 `available`（清空负责人与租约），
+  不硬指派给上一轮的人——他可能已经下班了。
+- 每张卡有一份轮次记录，超过 3 轮（第 4 轮起）工具会提醒：改到三轮还叫「小改动」，
+  通常是方向错了，该重开一张卡而不是继续叠。
+
+### 临时要求：task note，一句话先记下来
+
+```bash
+team task note TASK-007 --body "用户说顺便把图标也换掉"   # 干活的顺手记
+team note list --status pending                     # 谁都能看
+team note triage a1b2c3 append --as "用户确认并入本轮"   # 定性
+```
+
+- 场景：用户随口一句「顺便把 X 也改了」，而你现在腾不出手。
+  记一句就完事，不必打断手上的活。
+- 定性只有主理人 / human 能做，三种结论：`append`（并进当前卡）、
+  `newtask`（单开一张）、`ignore`（记下了，不做）。
+- 工具**只记结论，不替你执行**：定性后要不要真 append，是人的动作。
+  自动执行会把「我以为你在说这个」变成既成事实。
 
 ## 里程碑：给拆任务一个终点
 
@@ -469,6 +590,14 @@ team msg decline MSG-005 --reason "这块归 backend，不在我的范围"   # �
 
 | 想干的事 | 命令 |
 |:--|:--|
+| 看整体 | `team board`（主理人 / 目标 / 计数 / 异常 / 待定性备注） |
+| 定目标 | `team focus set "登录页改版" --accept "灰度 10% 无报错"` |
+| 任命主理人 | `team steward take`（human）· `team steward transfer --to 阿毛 --reason "..."` |
+| 跑一轮调度 | `team tick` · `team tick --dry-run` |
+| 续租 | `team task beat TASK-001` |
+| 改需求不换卡 | `team task append TASK-001 --what "导出按钮改二级"` · `team task rounds TASK-001` |
+| 记临时要求 | `team task note TASK-001 --body "顺便换图标"` · `team note list --status pending` |
+| 定性备注 | `team note triage a1b2c3 append --as "用户确认并入本轮"` |
 | 判协作模式 | `team mode`（看生效值与判据）· `team mode set solo --reason "..."` |
 | 下班 / 上班 | `team off --reason "今天收工"` · `team on` |
 | 加入项目 | `team join --name 老金 --platform doubao --role backend` |
@@ -524,4 +653,4 @@ team msg decline MSG-005 --reason "这块归 backend，不在我的范围"   # �
 | `AGENT_OFF_DUTY` | 目标已下班，不接派活；确实要派加 `--force`（卡挂到他上班） |
 | schema 版本高于程序 | CLI 太旧，`team update apply` |
 
-项目：`xy-team` · schema v10 · 文档版本 v9
+项目：`xy-team` · schema v12 · 文档版本 v11

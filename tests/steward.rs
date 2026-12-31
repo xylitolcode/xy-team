@@ -454,8 +454,10 @@ fn tick_requires_the_steward() {
     s.join("老金", "human");
     s.join("阿毛", "backend");
 
-    // 还没任命主理人：谁都跑不了扫描，先拿个权限提示把人引到正确动作
-    assert_eq!(s.err("老金", &["tick"]), "PERMISSION_DENIED");
+    // 普通 Agent 跑不了调度，哪怕还没任命主理人
+    assert_eq!(s.err("阿毛", &["tick"]), "PERMISSION_DENIED");
+    // human 是用户的代理：不接任主理人也能直接跑（与 docs 口径一致）
+    s.ok("老金", &["tick"]);
     s.ok("老金", &["steward", "take"]);
     assert_eq!(s.err("阿毛", &["tick"]), "PERMISSION_DENIED");
     s.ok("老金", &["tick"]);

@@ -81,9 +81,10 @@ pub fn is_steward(conn: &Connection, actor: &Agent) -> Result<bool> {
 
 /// 编排动作的闸门。所有「改图」的命令都先过这里，
 /// 而不是各自散落一句 `if role == "steward"`——那样迟早有一条漏掉。
+/// 主理人本人或者 human（用户的代理，随时能接回来）都放行。
 #[allow(dead_code)] // M2 起的改派 / 取消命令用它，先落在这里免得散落各处
 pub fn require(conn: &Connection, actor: &Agent, action: &str) -> Result<()> {
-    if is_steward(conn, actor)? {
+    if is_steward(conn, actor)? || is_human(actor) {
         return Ok(());
     }
     let current = steward(conn)?;

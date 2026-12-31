@@ -236,8 +236,15 @@ team update apply --manifest x.json  # 走本地清单，离线用
 | root_path | TEXT | 项目根目录绝对路径 |
 | created_at | INTEGER | 创建时间 |
 | mode | TEXT | 工作模式：`auto`（默认）/ `concurrent` / `sequential` / `solo`（schema v8） |
+| steward_agent_id | TEXT | 当前主理人 Agent id；NULL 表示未任命（schema v11） |
+| focus_text | TEXT | 当前目标，一句话（schema v11） |
+| focus_acceptance | TEXT | 验收口径，一句话（schema v11） |
+| focus_set_by | TEXT | 目标设定者 |
+| focus_set_at | INTEGER | 目标设定时间 |
+| claim_ttl_minutes | INTEGER | 领卡租约时长（分钟），NULL 用默认 20（schema v11） |
+| max_active_tasks | INTEGER | 每人 WIP 上限，NULL 用默认 3（schema v11） |
 
-单行表。`mode` 是**软约束**，不参与权限判断，只影响默认值与提示（见 15 章）。
+单行表。`mode` 是**软约束**，不参与权限判断，只影响默认值与提示（见 15 章）。主理人与当前目标见 8.20。
 
 ## 4.2 agents
 
@@ -289,8 +296,11 @@ team update apply --manifest x.json  # 走本地清单，离线用
 | updated_at | INTEGER | 更新时间 |
 | submitted_at | INTEGER | 提交时间 |
 | completed_at | INTEGER | 完成时间 |
+| lease_expires_at | INTEGER | 领卡租约到期时刻；NULL 表示无租约（schema v11） |
+| heartbeat_at | INTEGER | 最近一次 beat 续租时刻（schema v11） |
+| round | INTEGER | 当前轮次，老数据为 1（schema v12） |
 
-索引：`(status, priority)`、`(assignee, status)`、`parent_id`、`milestone_id`。
+索引：`(status, priority)`、`(assignee, status)`、`parent_id`、`milestone_id`、租约到期时间（部分索引，`lease_expires_at IS NOT NULL`）。
 
 ## 4.3.1 task_participants（schema v3 新增）
 
@@ -570,6 +580,36 @@ pit_title_chars = 60
 
 与 `agent_event_cursors`（`wait` 用的）分开是刻意的：两者语义不同，共用一份会被对方悄悄吃掉事件。`wait` 是"我要阻塞等那一条"，尾巴是"搭车看一眼"。
 
+## 4.15 task_rounds（schema v12 新增）
+
+任务续轮的轮次记录：每张卡有一个"头部 + 若干轮"，round 1 是原始需求，之后每次 `task append` 开一轮。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| id | TEXT | 主键 UUID |
+| task_id | TEXT | 外键到 `tasks`，级联删除 |
+| round | INTEGER | 第几轮（`(task_id, round)` 唯一） |
+| what | TEXT | 这一轮要做什么；round 1 是原始需求 |
+| status | TEXT | `open`（这一轮未收尾）/ `closed` |
+| opened_by / opened_at | TEXT / INTEGER | 谁在何时开的这轮 |
+| closed_at / closed_by | TEXT / INTEGER | 何时被谁收尾 |
+
+## 4.16 notes（schema v12 新增）
+
+临时需求备注：干活时用户顺口提的一句"顺便也改一下"，挂在这张卡上，不改状态、不进依赖图，等主理人定性。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| id | TEXT | 主键 UUID |
+| task_id | TEXT | 外键到 `tasks`，级联删除 |
+| agent_id | TEXT | 记下这条备注的人 |
+| body | TEXT | 备注正文 |
+| status | TEXT | `pending`（等定性）/ `triaged` |
+| verdict | TEXT | `append` / `newtask` / `ignore` |
+| verdict_note | TEXT | 定性说明 |
+| triaged_by / triaged_at | TEXT / INTEGER | 谁在何时定的性 |
+| created_at | INTEGER | 记录时间 |
+
 ---
 
 # 5. 身份与权限
@@ -606,6 +646,8 @@ pit_title_chars = 60
 
 **禁止：** Agent 修改他人负责的任务、冒充其他 Agent 写数据、把决策置为 `accepted`。所有写操作以 token 解析出的 `actor` 落库，命令行传入的 `from` 参数一律忽略。
 
+**主理人（编排权，schema v11）：** 项目级唯一身份，存 `projects.steward_agent_id`，不由角色名充当。`human` 可任命或顶替主理人；主理人或 `human` 可定当前目标、跑 `tick`、给备注定性；`task append` 允许原负责人 / 创建者 / 主理人 / `human`。主理人不写代码、不审代码、不拦消息（详见 8.20）。
+
 V1 不做跨机器身份认证。
 
 ## 5.4 命令 × 身份矩阵
@@ -614,7 +656,7 @@ V1 不做跨机器身份认证。
 三种取值：
 
 - `not-needed`：压根不看身份。`init` / `join` / `agents` / `schema` / `access` / `render` / `export` / `import` / `gc` / `update`。
-- `optional`：有身份就带上"我的"视角，没有也放行。`task list|show|tree|deps`、`milestone list|show`、`pit list|show`、`decision list|export`、`event list`。
+- `optional`：有身份就带上"我的"视角，没有也放行。`task list|show|tree|deps|rounds`、`milestone list|show`、`pit list|show`、`decision list|export`、`event list`、`focus`、`steward`、`board`、`note list`。
 - `required`：会改账本，必须有身份。其余全部（认领、推进状态、发消息、记坑、锁里程碑、提决策…）。
 
 两个容易踩的点已经处理掉：
@@ -680,6 +722,7 @@ TASK_CREATED  TASK_ASSIGNED  TASK_CLAIMED  TASK_STARTED
 TASK_BLOCKED  TASK_SUBMITTED  TASK_REVIEW_STARTED  TASK_REJECTED
 TASK_COMPLETED  TASK_CANCELLED  TASK_RELEASED
 TASK_PARTICIPANT_JOINED  TASK_PARTICIPANT_LEFT
+TASK_LEASE_EXPIRED  TASK_UNBLOCKED  TASK_APPENDED
 
 MESSAGE_CREATED  MESSAGE_REPLIED  MESSAGE_ACKNOWLEDGED  MESSAGE_RESOLVED
 MESSAGE_DECLINED  MESSAGE_CLOSED
@@ -689,6 +732,9 @@ DECISION_CREATED  DECISION_UPDATED
 TASK_DEPENDENCY_CREATED  TASK_DEPENDENCY_RESOLVED
 
 PROJECT_MODE_CHANGED
+
+STEWARD_ASSIGNED  FOCUS_SET  FOCUS_CLEARED
+NOTE_ADDED  NOTE_TRIAGED
 ```
 
 `PROJECT_MODE_CHANGED` 的 payload 是 `{from, to, reason}`，改模式的人记在 `actor` 上。
@@ -1063,6 +1109,92 @@ team on                                     # 上班：撤掉标记
 - 只在用户明确说了之后才 `off`，Agent 不自行判断「我没活就下班」——用户以为你还在，活就没人接。
 - `off` 不清理卡片：它是关闭「派活」入口，不是退出项目。走之前该 `release` 的 `release`，该 `submit` / `block` 的写清原因。
 - 重复 `off` / `on` 不写事件，只回一句「本来就在岗 / 已经在岗外了」。
+
+## 8.20 主理人与调度（steward / focus / tick / board）
+
+Agent 互相派活时，任务图的「边」谁都能画：A 等 B 的产物、B 又在等 A 的产物，两边都"在努力"，没人报错，就那么耗着。加聊天、加催促治不好，只能给图收一个编排者。
+
+**主理人不是门卫。** 三条通道照旧：用户 ↔ 干活的人直连，说具体要改什么；用户 ↔ 主理人问进度、定方向；Agent ↔ Agent 照旧互派任务，没有新增审批。主理人只做三件事——**定当前目标、编排任务（改派 / 拆合 / 优先级）、断死锁**；不写代码、不审代码、不拦消息。
+
+```bash
+team steward take                                   # 第一任由 human 任命
+team steward                                        # 现在是谁、目标是什么
+team steward transfer --to 阿毛 --reason "分工调整"
+```
+
+- 主理人是**项目级唯一身份**，存在库里（`projects.steward_agent_id`），不是角色名：角色是自由字符串，一个 id 只能指一个人。
+- 第一任由 `human` 任命；已有主理人时，只有 `human` 能顶替，`transfer` / `take` 换人必须说明原因（`--reason`），写进事件流。`human` 是用户的代理，换人不等于交权：目标它随时能改回来。Agent 自封不了。
+
+### 当前目标（focus）
+
+```bash
+team focus set "登录页改版" --accept "灰度 10% 无报错"
+team focus            # 现在在干什么、怎么算完
+team focus clear
+```
+
+- 目标 ≤80 字 + 验收 ≤160 字，超限直接拒绝。再长就不是目标，是文档。
+- 只有主理人或 `human` 能改。每次改动广播全员（`FOCUS_SET` / `FOCUS_CLEARED`）：目标是所有人判断「这张卡还要不要做」的依据，悄悄换了等于没人知道。
+- 为什么要它：并行链越多，互等的组合越多。一次只推进一件事是**预防**，比事后检测死锁便宜一个数量级。
+
+### 租约（领卡即计租，beat 续租）
+
+领卡即开始计租（默认 20 分钟，`projects.claim_ttl_minutes` 可覆盖）。还在干就续一次；完成 / 交还 / 退回都会自动清租。
+
+```bash
+team task beat TASK-012
+```
+
+- 只写库、只续时、不改状态；一个动作超 10 分钟没碰队工具，就顺手 beat 一次。
+- 过期后 `team tick` 把卡收回 `available`、清掉 assignee，并通知原负责人、创建者与主理人。
+
+### 调度（tick）
+
+```bash
+team tick              # 真正执行
+team tick --dry-run    # 只看会做什么，不动库
+```
+
+按固定顺序做五件事：回收过期租约 → 解开依赖已满足的 `blocked` → 报出阻塞超 20 分钟且没登记依赖的卡 → 报消息层的互等 → 列出当前可领的卡。
+
+- 权限：主理人或 `human`。它是**编排**动作，不审代码。
+- 回收与解锁都会发通知，谁的事谁收到。
+- 互等只报不自动解：两边都挂着时，由人决定改派、拆卡还是降级。工具替它猜，容易把「有人在认真等一个答案」误判成死锁。
+
+### 续轮（task append / rounds）
+
+```bash
+team task append TASK-012 --what "导出按钮改成二级，不要主按钮"
+team task rounds TASK-012
+```
+
+- 用户改需求时**同一张卡加一轮**，上下文、参与者、依赖、里程碑都留着；round 1 是原始需求，之后每轮记在 `task_rounds`。
+- 权限：原负责人、创建者、主理人或 `human`；别人用 `task note` 提一句。
+- `submitted` / `reviewing` 时不接受 append（先验收或退回），已取消的卡也不续轮。
+- `completed` 的卡被 append 会复活回 `available`（清空负责人与租约），不硬指派给上一轮的人；超过 3 轮（第 4 轮起）工具会提醒该重开一张卡。
+
+### 临时要求（task note / note triage）
+
+```bash
+team task note TASK-007 --body "用户说顺便把图标也换掉"   # 干活的顺手记
+team note list --status pending                     # 谁都能看
+team note triage a1b2c3 append --as "用户确认并入本轮"  # 主理人或 human 定性
+```
+
+- 备注挂在卡上、不改状态、不进依赖图、不占 WIP 额度，等主理人或 `human` 定性：`append`（并进当前卡）/ `newtask`（单开一张）/ `ignore`（记下了，不做）。
+- 工具**只记结论，不替你执行**：定性后要不要真 append，是人的动作。自动执行会把「我以为你在说这个」变成既成事实。
+
+### WIP 上限
+
+`projects.max_active_tasks`（默认 3）。领新卡（`task claim`）或派人（`task assign`）时，对方名下 `claimed` / `in_progress` 的卡达到上限就拒绝（`TASK_LIMIT_REACHED`）；已经握在手里的卡继续推进不受影响。
+
+### 一屏简报（board）
+
+```bash
+team board          # 加 --format json 给 agent 解析
+```
+
+输出五段：主理人是谁、当前目标与验收、`进行中 / 可领 / 阻塞 / 待验收` 计数、异常（租约过期、长时间阻塞、互等）、待定性备注。只读、免身份；它不是「你该干什么」，后者自己从可领列表里挑。`join` 后的首屏提示也指向这里。
 
 ---
 
