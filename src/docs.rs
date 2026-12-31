@@ -18,7 +18,7 @@ use crate::util::{ago, fmt_utc, now_ts};
 use std::path::{Path, PathBuf};
 
 /// 文档格式版本。改了排版就加一，旧文件会被自动重写。
-pub const DOCS_VERSION: u32 = 11;
+pub const DOCS_VERSION: u32 = 12;
 
 pub const TASKS_FILE: &str = "TASKS.md";
 pub const README_FILE: &str = "README.md";
@@ -516,12 +516,12 @@ team board          # 加 --format json 给 agent 解析
 ```
 
 输出五段：主理人是谁、当前目标与验收、`进行中 / 可领 / 阻塞 / 待验收` 计数、
-异常（租约过期、长时间阻塞、互等）、待定性备注。一屏看完再决定干什么。
+异常（租约过期、长时间阻塞、互等、互锁告警）、待定性备注。一屏看完再决定干什么。
 
 - `team board` 只读，不拦人、不需要身份。它是「项目现在什么样」，
   不是「你该干什么」——后者自己从可领列表里挑。
 - 异常那一段是给人看的：租约过期跑 `team tick`，互等要人拍板，长时间阻塞
-  要么改派要么拆卡。工具能做的只是把「没人喊但确实卡着」的事摆到明面上。
+  要么改派要么拆卡，互锁告警（`⚠ 互锁 …`）找主理人裁决。工具能做的只是把「没人喊但确实卡着」的事摆到明面上。
 - Agent 每次上场先跑这一屏，比先翻十个命令快得多。
 
 ## 开工第一件事：判断现在是哪种协作模式
@@ -794,13 +794,36 @@ team tick              # 真正执行
 team tick --dry-run    # 只看会做什么，不动库
 ```
 
-一轮按固定顺序做五件事：回收过期租约 → 解开依赖已满足的阻塞 → 报出
-阻塞超 20 分钟且没登记依赖的卡 → 报消息层的互等 → 列出当前可领的卡。
+一轮按固定顺序做六件事：回收过期租约 → 解开依赖已满足的阻塞 → 报出
+阻塞超 20 分钟且没登记依赖的卡 → 报消息层的互等 → 互锁信号按阈值升级为
+`DEADLOCK_WARNING`（见下节）→ 列出当前可领的卡。
 
 - 权限：要主理人身份（或 human）。它是**编排**动作，不审代码。
 - 回收与解锁都会发通知，谁的事谁收到。
 - 互等只报不自动解：两个 Agent 都挂着时，该由人决定是改派、拆卡还是降级。
   工具替它猜，容易把「有人在认真等一个答案」误判成死锁。
+
+### 互锁告警：只报不自动解，禁止推脱话术
+
+三类信号会被记成「互锁观察」：
+
+| 信号 | 长什么样 | 什么时候升级 |
+|:--|:--|:--|
+| 成环尝试 | `task depend` 会成环被当场拒（环不落库），但每次尝试都记一次 | 同一对任务在窗口内重复出现，或首次出现后持续未解 |
+| 消息互等 | A 停在对 B 的问题上，B 也停在对 A 的问题上 | 同上（按 Agent 对） |
+| 双向阻塞 | 卡 X 的 `block --reason` 引用了 Y 的编号，Y 的 reason 又引用了 X，且两者没登记依赖 | 同上（按任务对） |
+
+- 阈值在 `.agent-team/config.toml` 的 `[deadlock]` 里配：`warn_after_minutes = 10`（首次出现后持续多久告警）、
+  `warn_repeats = 2`（窗口内重复见到几次告警）。缺省就是 10 分钟 / 2 次。
+- 达到阈值时：写一条 `DEADLOCK_WARNING` 事件，通知当事双方与主理人，
+  `team tick` 与 `team board` 的异常段都会展示 `⚠ 互锁 …`。
+- **只告警，不自动解**。裁决权在主理人（改派 / 拆卡 / 调序），裁决不了由主理人向用户汇报。
+- **禁止「让对方先完成、自己再来」这类推脱话术**。正确动作：把情况发给主理人
+  （`team msg send --to 主理人 --type question --body "..." --expects "要个裁决"`），
+  等主理人裁决；工具文案与成环报错都会把这句话点出来。
+- `task block --reason "等 TASK-003 …"` 里提到了别的任务号、本卡却没登记对它的依赖时，
+  会提示 `team task depend <本卡> TASK-003`（只提示，不自动登记）。
+  不登记依赖的「等对方」不算阻塞，没有谁会来解。
 
 ### 改需求：append，别换卡
 
@@ -810,7 +833,7 @@ team task rounds TASK-012
 ```
 
 - 用途：卡做完（或做到一半）用户又提改动。**同一张卡加一轮**，
-  上下文、参与者、依赖、里程碑都留着。
+  上下文、参与者、依赖、里程碑都留着。每追加一轮版本号也 +1（`--what` 就是这次变更的理由）。
 - 谁可以：原负责人，或主理人 / 创建者。别人请改用 `task note` 提一句。
 - 卡在 `submitted` / `reviewing` 时别 append：先验收或退回，不然
   验收的和改动的会撞在一起。
@@ -818,6 +841,37 @@ team task rounds TASK-012
   不硬指派给上一轮的人——他可能已经下班了。
 - 每张卡有一份轮次记录，超过 3 轮（第 4 轮起）工具会提醒：改到三轮还叫「小改动」，
   通常是方向错了，该重开一张卡而不是继续叠。
+
+### 改卡片内容：task update，写理由、升版本、留快照
+
+```bash
+team task update TASK-012 --priority high --title "新标题" --reason "用户要求先上手机号登录"
+team task history TASK-012            # 看所有版本：谁、何时、改了什么、为什么
+team task history TASK-012 --version 2   # 看第 2 版的完整快照
+```
+
+- 卡是一等公民：标题、描述、验收标准、优先级、角色、审核方式都能改，不用换卡。
+- **`--reason` 必填**（≤200 字）；没有字段实际变化会被拒；版本号 +1，
+  当前版本的所有内容写一条 `task_versions` 快照（`task show` 会显示 `版本 vN`）。
+- 谁可以：原负责人、创建者、主理人、human（与 append 同一口径）。
+- 状态限制：`available / claimed / in_progress / blocked` 可改；`submitted / reviewing` 先验收或退回；
+  `completed` 用 `append` 复活；`cancelled` 不可改。
+- 不动状态、负责人、父任务、里程碑——那些各有自己的命令（`assign` / `transfer` / `create --parent` / `milestone`）。
+- 每次修改发 `TASK_UPDATED` 事件并通知负责人、创建者、参与者与主理人。
+
+### 字数上限：说明要精确简洁
+
+写不下就说明该拆卡或另开一张，而不是把卡写成需求文档。超限报 `USAGE_ERROR` 并说明超了多少、上限多少。
+旧数据不追溯，只约束新写入。
+
+| 字段 | 上限 |
+|:--|:--|
+| 任务标题 `title` | 40 字 |
+| 描述 `description` | 500 字 |
+| 验收标准 `--accept` | 每条 100 字，最多 8 条（不能空条目） |
+| `task update --reason` | 200 字 |
+| `task append --what` | 280 字 |
+| `task note --body` | 200 字 |
 
 ### 临时要求：task note，一句话先记下来
 
@@ -861,6 +915,8 @@ team task tree TASK-012          # 看整棵子树，还差哪几块
 - 父任务 `complete` 前，子任务必须全部 `completed` 或 `cancelled`，否则拒绝——
   这是"别漏活"的最后一道闸。
 - 子任务默认继承父任务的里程碑，所以锁定的里程碑同样挡住它。
+- **任务范围内的补充一律挂子任务**（`--parent`）：不要为同一范围内的补充另开平级卡，
+  也不要什么都塞进父任务；超出原任务范围的才另开新卡。
 
 ## 审核方式：自己的活自己验
 
@@ -1075,6 +1131,7 @@ team msg decline MSG-005 --reason "这块归 backend，不在我的范围"   # �
 | 跑一轮调度 | `team tick` · `team tick --dry-run` |
 | 续租 | `team task beat TASK-001` |
 | 改需求不换卡 | `team task append TASK-001 --what "导出按钮改二级"` · `team task rounds TASK-001` |
+| 改卡片内容 / 查版本 | `team task update TASK-001 --priority high --reason "用户改主意"` · `team task history TASK-001 [--version N]` |
 | 记临时要求 | `team task note TASK-001 --body "顺便换图标"` · `team note list --status pending` |
 | 定性备注 | `team note triage a1b2c3 append --as "用户确认并入本轮"` |
 | 判协作模式 | `team mode`（看生效值与判据）· `team mode set solo --reason "..."` |
@@ -1120,6 +1177,8 @@ team msg decline MSG-005 --reason "这块归 backend，不在我的范围"   # �
 - 别用 `msg ack` 代替回复：`ack` 只是「我看见了」，欠条照样挂在你名下。
 - 别对消息保持沉默：不接就 `msg decline --reason`。沉默会让对方只好去问用户。
 - 别把问题发给「一个名字」就以为完事：对方可能已下班。优先 `--to role:xxx`，系统会跳过下班的人。
+- 别说「你先完成我再做」这类推脱话：互相等就是互锁。把情况发给主理人裁决，裁决不了由主理人向用户汇报。
+- 别硬凑依赖环：`depend` 成环当场拒绝并计数，重复尝试会升级成 `DEADLOCK_WARNING`。
 
 ## 出问题先看这里
 

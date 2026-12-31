@@ -3,7 +3,7 @@ use crate::error::{AppError, ErrorCode, Result};
 use crate::events;
 use crate::tasks;
 use crate::util::now_ts;
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use serde_json::json;
 
@@ -74,6 +74,7 @@ pub fn depend(
     task_ref: &str,
     depends_on_ref: &str,
     kind: &str,
+    th: crate::deadlock::Threshold,
 ) -> Result<Dependency> {
     if !TYPES.contains(&kind) {
         return Err(AppError::new(
@@ -89,13 +90,42 @@ pub fn depend(
         return Err(AppError::new(ErrorCode::Usage, "任务不能依赖自己"));
     }
 
-    // 成环检查：被依赖方是否已经（间接）依赖了本任务
+    // 成环检查：被依赖方是否已经（间接）依赖了本任务。
+    // 环本身不落库（当场拒绝），但这次尝试要记下来：它是互锁信号，
+    // 同一对反复尝试达到阈值就升级成 DEADLOCK_WARNING。
     if let Some(path) = chain_to(&tx, &upstream.id, &task.id)? {
-        return Err(AppError::new(
-            ErrorCode::DependencyCycle,
-            format!("{} 依赖 {} 会成环：{} → {}", task.code, upstream.code, upstream.code, path.join(" → ")),
-        )
-        .with_details(json!({"cycle": path})));
+        let mut cycle = vec![upstream.code.clone()];
+        cycle.extend(path.iter().cloned());
+        let now = now_ts();
+        events::append(
+            &tx,
+            "DEPENDENCY_CYCLE_BLOCKED",
+            &actor.id,
+            "task",
+            &task.id,
+            json!({
+                "code": task.code,
+                "depends_on": upstream.code,
+                "cycle": cycle,
+            }),
+        )?;
+        let warning = crate::deadlock::record_cycle(&tx, &actor.id, &task, &upstream, th, now)?;
+        // 事务要提交：事件与 watch 必须留下来，否则这次尝试就白记了
+        tx.commit()?;
+
+        let mut message = format!(
+            "{} 依赖 {} 会成环：{}。\n这会让两边互相等待（互锁）。{}",
+            task.code,
+            upstream.code,
+            cycle.join(" → "),
+            crate::deadlock::ESCALATE_HINT
+        );
+        let mut details = json!({ "cycle": cycle });
+        if let Some(w) = &warning {
+            message.push_str(&format!("\n{}", w.text));
+            details["deadlock_warning"] = json!(w);
+        }
+        return Err(AppError::new(ErrorCode::DependencyCycle, message).with_details(details));
     }
 
     let exists: bool = tx
@@ -187,4 +217,38 @@ pub fn unsatisfied_hard(conn: &Connection, task_id: &str) -> Result<i64> {
         params![task_id],
         |r| r.get(0),
     )?)
+}
+
+/// block --reason 里提到别的任务号、本卡却没登记对它的依赖：给提示。
+/// 只提示，不自动登记依赖——「在等谁」是人的判断，不是工具替人猜的。
+pub fn block_reference_hints(conn: &Connection, task: &tasks::Task) -> Result<Vec<String>> {
+    let Some(reason) = &task.block_reason else {
+        return Ok(Vec::new());
+    };
+    let mine = of_task(conn, &task.id)?;
+    let mut hints = Vec::new();
+    for code in crate::deadlock::task_codes_in(reason) {
+        if code == task.code {
+            continue;
+        }
+        // 不存在的编号只是文字，不是等待对象
+        if conn
+            .query_row("SELECT 1 FROM tasks WHERE code = ?1", params![code], |_| Ok(()))
+            .optional()?
+            .is_none()
+        {
+            continue;
+        }
+        if mine.iter().any(|d| d.depends_on_code == code) {
+            continue;
+        }
+        hints.push(format!(
+            "⚠ 你提到了 {code}，但 {} 没有登记对它的依赖：\n   \
+             在等它就登记：team task depend {} {code}\n   \
+             不登记依赖的等待不算阻塞，没人会来解；对方也在等你时就是互锁——\
+             发给主理人裁决，禁止「让对方先完成、自己再来」的推脱话术。",
+            task.code, task.code
+        ));
+    }
+    Ok(hints)
 }

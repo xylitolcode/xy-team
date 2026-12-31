@@ -17,6 +17,46 @@ pub struct ProjectConfig {
     /// 可调上限，缺省就用默认值；项目里写 [limits] 就能覆盖
     #[serde(default)]
     pub limits: Limits,
+    /// 互锁（死锁）告警阈值，缺省就用默认值；项目里写 [deadlock] 就能覆盖
+    #[serde(default)]
+    pub deadlock: Deadlock,
+}
+
+/// 互锁信号升级为「死锁告警」的阈值
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Deadlock {
+    /// 同一对信号首次出现后持续多少分钟仍未解，就告警
+    #[serde(default = "default_deadlock_warn_minutes")]
+    pub warn_after_minutes: i64,
+    /// 同一对信号在窗口内被重复看见几次，就告警
+    #[serde(default = "default_deadlock_warn_repeats")]
+    pub warn_repeats: i64,
+}
+
+fn default_deadlock_warn_minutes() -> i64 {
+    10
+}
+
+fn default_deadlock_warn_repeats() -> i64 {
+    2
+}
+
+impl Default for Deadlock {
+    fn default() -> Self {
+        Self {
+            warn_after_minutes: default_deadlock_warn_minutes(),
+            warn_repeats: default_deadlock_warn_repeats(),
+        }
+    }
+}
+
+impl Deadlock {
+    pub fn sanitized(self) -> Self {
+        Self {
+            warn_after_minutes: self.warn_after_minutes.clamp(1, 1440),
+            warn_repeats: self.warn_repeats.clamp(1, 100),
+        }
+    }
 }
 
 /// 各种"别写太长"的硬上限。单位是字符数（按 Unicode 字符算，不是字节）
@@ -78,6 +118,7 @@ impl ProjectConfig {
                 protocol_version: default_protocol_version(),
             },
             limits: Limits::default(),
+            deadlock: Deadlock::default(),
         }
     }
 
@@ -86,6 +127,7 @@ impl ProjectConfig {
         let mut config: Self = toml::from_str(&raw)?;
         // 手写的上限可能是 0 或者离谱的大数，收进合理区间再用
         config.limits = config.limits.clone().sanitized();
+        config.deadlock = config.deadlock.clone().sanitized();
         Ok(config)
     }
 

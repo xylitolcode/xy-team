@@ -414,6 +414,8 @@ pub struct TickReport {
     pub stale_blocked: Vec<StaleBlock>,
     /// 相互等待的 Agent 对（消息层面）
     pub mutual_waits: Vec<String>,
+    /// 互锁告警：达到阈值的互等 / 成环尝试 / 双向阻塞（含仍活跃的旧告警）
+    pub deadlocks: Vec<crate::deadlock::Warning>,
     /// 当前目标；None 表示没定
     pub focus: Option<String>,
     /// 现在就能干的卡（没被 hard 依赖挡住、没人领）
@@ -424,7 +426,12 @@ pub struct TickReport {
 ///
 /// 顺序固定、可重入：同一份数据跑两遍，第二遍应当什么都不做。
 /// `dry_run` 打印「这一轮会做什么」，不落库——调参和排障靠它。
-pub fn tick(conn: &mut Connection, actor: &Agent, dry_run: bool) -> Result<TickReport> {
+pub fn tick(
+    conn: &mut Connection,
+    actor: &Agent,
+    dry_run: bool,
+    deadlock_threshold: crate::deadlock::Threshold,
+) -> Result<TickReport> {
     require(conn, actor, "跑 tick（扫租约、解阻塞）")?;
     let now = now_ts();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -600,6 +607,9 @@ pub fn tick(conn: &mut Connection, actor: &Agent, dry_run: bool) -> Result<TickR
         Err(_) => Vec::new(),
     };
 
+    // 4b. 互锁信号按阈值升级：只告警（写 DEADLOCK_WARNING、通知双方与主理人），不自动解
+    let deadlocks = crate::deadlock::scan(&tx, actor, deadlock_threshold, now)?;
+
     // 5. 现在就能干的卡：给派活和「我该做什么」一个共同口径
     let ready = {
         let mut stmt = tx.prepare(
@@ -623,6 +633,7 @@ pub fn tick(conn: &mut Connection, actor: &Agent, dry_run: bool) -> Result<TickR
         unblocked,
         stale_blocked,
         mutual_waits,
+        deadlocks,
         focus: focus(&tx)?.map(|f| f.text),
         ready,
     };

@@ -3,6 +3,7 @@ mod auth;
 mod cli;
 mod config;
 mod db;
+mod deadlock;
 mod decisions;
 mod deps;
 mod docs;
@@ -48,6 +49,7 @@ struct ProjectCtx {
     root: PathBuf,
     project_id: String,
     project_name: String,
+    config: config::ProjectConfig,
 }
 
 // ---------------------------------------------------------------- 身份矩阵
@@ -130,6 +132,8 @@ const ACCESS_ROWS: &[(&str, IdentityNeed, &str)] = &[
     ("task.beat", IdentityNeed::Required, "续租得证明卡在你手里"),
     ("task.append", IdentityNeed::Required, "续轮要留是谁追加的"),
     ("task.rounds", IdentityNeed::Optional, "轮次历史公开"),
+    ("task.update", IdentityNeed::Required, "改内容要留是谁改的、为什么改"),
+    ("task.history", IdentityNeed::Optional, "版本历史公开"),
     ("task.note", IdentityNeed::Required, "备注要记在提的人头上"),
     ("note.list", IdentityNeed::Optional, "待定性清单公开，谁都能看"),
     ("note.triage", IdentityNeed::Required, "定性是编排动作"),
@@ -238,6 +242,8 @@ fn identity_name(cmd: &Command) -> String {
             TaskCmd::Beat { .. } => "task.beat",
             TaskCmd::Append { .. } => "task.append",
             TaskCmd::Rounds { .. } => "task.rounds",
+            TaskCmd::Update { .. } => "task.update",
+            TaskCmd::History { .. } => "task.history",
             TaskCmd::Note { .. } => "task.note",
         }
         .into(),
@@ -756,6 +762,7 @@ fn is_mutating(cmd: &Command) -> bool {
                 | TaskCmd::Depend { .. }
                 | TaskCmd::Undepend { .. }
                 | TaskCmd::Append { .. }
+                | TaskCmd::Update { .. }
                 | TaskCmd::Note { .. }
         ),
 
@@ -851,10 +858,12 @@ fn write_label(cmd: &Command) -> Option<&'static str> {
             TaskCmd::Depend { .. } => "task.depend",
             TaskCmd::Undepend { .. } => "task.undepend",
             TaskCmd::Append { .. } => "task.append",
+            TaskCmd::Update { .. } => "task.update",
             TaskCmd::Note { .. } => "task.note",
             // 心跳不带幂等键：它只是把时间顶住，重放一次没有副作用
             TaskCmd::Beat { .. }
             | TaskCmd::Rounds { .. }
+            | TaskCmd::History { .. }
             | TaskCmd::List { .. }
             | TaskCmd::Available { .. }
             | TaskCmd::Deps { .. }
@@ -954,8 +963,9 @@ fn project_ctx(cli: &Cli) -> Result<ProjectCtx> {
     let config = project::load_config(&root)?;
     Ok(ProjectCtx {
         root,
-        project_id: config.project.id,
-        project_name: config.project.name,
+        project_id: config.project.id.clone(),
+        project_name: config.project.name.clone(),
+        config,
     })
 }
 
@@ -1526,7 +1536,13 @@ fn cmd_task(cli: &Cli, cmd: &TaskCmd) -> Result<Report> {
         TaskCmd::Block { task, reason } => {
             let actor = auth::require_identity(&identity, &ctx.project_id)?;
             let t = tasks::apply(&mut conn, actor, task, Op::Block, Some(reason))?;
-            Ok(single_task_report(format!("{} 已阻塞 {}", t.code, t.title), &t))
+            let mut text = format!("{} 已阻塞 {}", t.code, t.title);
+            // 提了别的任务号却没登记依赖：给 depend 提示（不自动登记）
+            for hint in deps::block_reference_hints(&conn, &t)? {
+                text.push('\n');
+                text.push_str(&hint);
+            }
+            Ok(single_task_report(text, &t))
         }
         TaskCmd::Submit { task } => {
             let actor = auth::require_identity(&identity, &ctx.project_id)?;
@@ -1613,6 +1629,90 @@ fn cmd_task(cli: &Cli, cmd: &TaskCmd) -> Result<Report> {
             }
             Ok(Report { text, data: json!({ "task": t }) })
         }
+        TaskCmd::Update { task, reason, title, description, acceptance, priority, role, review_mode } => {
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let patch = tasks::TaskPatch {
+                title: title.as_deref(),
+                description: description.as_deref(),
+                acceptance: if acceptance.is_empty() { None } else { Some(acceptance.as_slice()) },
+                priority: priority.as_deref(),
+                role: role.as_deref(),
+                review_mode: review_mode.as_deref(),
+            };
+            let (t, changes) = tasks::update(&mut conn, actor, task, reason, &patch)?;
+            let text = format!(
+                "{} → v{} · {}\n理由：{}",
+                t.code,
+                t.version,
+                describe_task_changes(&changes),
+                reason.trim()
+            );
+            Ok(Report { text, data: json!({ "task": t, "version": t.version, "changes": changes }) })
+        }
+        TaskCmd::History { task, version } => {
+            let t = tasks::get(&conn, task)?;
+            let entries = tasks::history(&conn, &t)?;
+            if let Some(v) = version {
+                let entry = entries.iter().find(|e| e.version == *v).ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::Usage,
+                        format!("{} 没有 v{v}：现有 v1..v{}", t.code, t.version),
+                    )
+                })?;
+                let mut lines = vec![format!(
+                    "{} v{} · {} · {} 改 · 理由：{}",
+                    t.code,
+                    entry.version,
+                    util::fmt_utc(entry.changed_at),
+                    entry.changed_by_name.clone().unwrap_or_else(|| "-".into()),
+                    entry.reason
+                )];
+                if let Some(s) = entry.snapshot.as_object() {
+                    for key in
+                        ["title", "description", "role", "priority", "review_mode", "milestone", "parent", "round", "status"]
+                    {
+                        if let Some(value) = s.get(key) {
+                            let shown = match value {
+                                Value::Null => "-".to_string(),
+                                Value::String(text) => text.clone(),
+                                other => other.to_string(),
+                            };
+                            lines.push(format!("{key}: {shown}"));
+                        }
+                    }
+                    if let Some(Value::Array(items)) = s.get("acceptance") {
+                        lines.push(format!("acceptance ({}):", items.len()));
+                        for item in items {
+                            lines.push(format!("  - {}", item.as_str().unwrap_or("")));
+                        }
+                    }
+                }
+                return Ok(Report {
+                    text: lines.join("\n"),
+                    data: json!({ "task": t, "version": entry }),
+                });
+            }
+            let mut lines = vec![format!(
+                "{} · 当前 v{} · 共 {} 个版本（team task history {} --version N 看某一版全文）",
+                t.code, t.version, entries.len(), t.code
+            )];
+            for e in entries.iter().rev() {
+                let who = e.changed_by_name.clone().unwrap_or_else(|| "-".into());
+                if e.changed.is_empty() {
+                    lines.push(format!("  v{}  {}  {}  {}", e.version, util::fmt_utc(e.changed_at), who, e.reason));
+                } else {
+                    lines.push(format!(
+                        "  v{}  {}  {}  改 {} · 理由：{}",
+                        e.version,
+                        util::fmt_utc(e.changed_at),
+                        who,
+                        e.changed.join(", "),
+                        e.reason
+                    ));
+                }
+            }
+            Ok(Report { text: lines.join("\n"), data: json!({ "task": t, "versions": entries }) })
+        }
         TaskCmd::Rounds { task } => {
             let t = tasks::get(&conn, task)?;
             let items = tasks::rounds(&conn, &t.id)?;
@@ -1643,7 +1743,8 @@ fn cmd_task(cli: &Cli, cmd: &TaskCmd) -> Result<Report> {
         }
         TaskCmd::Depend { task, depends_on, dep_type } => {
             let actor = auth::require_identity(&identity, &ctx.project_id)?;
-            let dep = deps::depend(&mut conn, actor, task, depends_on, dep_type)?;
+            let th = deadlock::Threshold::from_config(&ctx.config.deadlock);
+            let dep = deps::depend(&mut conn, actor, task, depends_on, dep_type, th)?;
             let text = format!(
                 "{} 依赖 {}（{}）· 上游状态 {}",
                 dep.task_code, dep.depends_on_code, dep.dependency_type, dep.depends_on_status
@@ -1677,6 +1778,46 @@ fn cmd_task(cli: &Cli, cmd: &TaskCmd) -> Result<Report> {
             Ok(Report { text, data: json!({ "dependencies": items }) })
         }
     }
+}
+
+fn describe_task_changes(changes: &[tasks::FieldChange]) -> String {
+    changes
+        .iter()
+        .map(|c| match c.field.as_str() {
+            "title" => format!(
+                "title「{}」→「{}」",
+                c.from.as_str().unwrap_or(""),
+                c.to.as_str().unwrap_or("")
+            ),
+            "description" => format!(
+                "description {} 字 → {} 字",
+                c.from.as_str().map(|s| s.chars().count()).unwrap_or(0),
+                c.to.as_str().map(|s| s.chars().count()).unwrap_or(0)
+            ),
+            "acceptance" => format!(
+                "acceptance {} 条 → {} 条",
+                c.from.as_array().map(|a| a.len()).unwrap_or(0),
+                c.to.as_array().map(|a| a.len()).unwrap_or(0)
+            ),
+            "priority" => format!(
+                "priority {} → {}",
+                c.from.as_str().unwrap_or("-"),
+                c.to.as_str().unwrap_or("-")
+            ),
+            "role" => format!(
+                "role {} → {}",
+                c.from.as_str().unwrap_or("-"),
+                c.to.as_str().unwrap_or("-")
+            ),
+            "review_mode" => format!(
+                "review {} → {}",
+                c.from.as_str().unwrap_or("-"),
+                c.to.as_str().unwrap_or("-")
+            ),
+            other => format!("{other} 已改"),
+        })
+        .collect::<Vec<_>>()
+        .join("；")
 }
 
 fn task_line(task: &Task) -> String {
@@ -1813,6 +1954,10 @@ fn task_show_report(conn: &rusqlite::Connection, task: &Task) -> Report {
         },
         task.milestone_code.clone().unwrap_or_else(|| "无里程碑".into()),
         task.parent_code.clone().unwrap_or_else(|| "无（顶层任务）".into())
+    ));
+    text.push_str(&format!(
+        "版本 v{} · 第 {} 轮（team task history {} 看版本历史）\n",
+        task.version, task.round, task.code
     ));
     if let Some(name) = &task.completed_by_name {
         text.push_str(&format!("收尾人 {name}\n"));
@@ -2627,7 +2772,8 @@ fn cmd_tick(cli: &Cli, dry_run: bool) -> Result<Report> {
     let mut conn = open_db(&ctx)?;
     let identity = auth::authenticate_optional(&conn, &ctx.project_id, cli.agent.as_deref())?;
     let actor = auth::require_identity(&identity, &ctx.project_id)?;
-    let tick = steward::tick(&mut conn, actor, dry_run)?;
+    let th = deadlock::Threshold::from_config(&ctx.config.deadlock);
+    let tick = steward::tick(&mut conn, actor, dry_run, th)?;
 
     let mut lines: Vec<String> = Vec::new();
     lines.push(if dry_run {
@@ -2688,6 +2834,15 @@ fn cmd_tick(cli: &Cli, dry_run: bool) -> Result<Report> {
     if !tick.mutual_waits.is_empty() {
         lines.push(format!("互等：{}", tick.mutual_waits.join("、")));
         lines.push("  两边都停在对对方的一句话上。谁先回一条，僵局就破了。".to_string());
+    }
+
+    if !tick.deadlocks.is_empty() {
+        lines.push(format!("⚠ 互锁告警 {} 对（需要主理人裁决）", tick.deadlocks.len()));
+        for w in &tick.deadlocks {
+            let tag = if w.newly_warned { "【新】" } else { "" };
+            lines.push(format!("  {tag}{}", w.text));
+        }
+        lines.push(format!("  {}", deadlock::ESCALATE_HINT));
     }
 
     match &tick.focus {
@@ -2863,8 +3018,10 @@ fn cmd_board(cli: &Cli) -> Result<Report> {
 
     let threads = views::open_threads_all(&conn)?;
     let waits = views::mutual_waits_all(&threads);
+    let deadlocks =
+        deadlock::active_warnings(&conn, deadlock::Threshold::from_config(&ctx.config.deadlock), now)?;
 
-    if stale_leases.is_empty() && long_blocked.is_empty() && waits.is_empty() {
+    if stale_leases.is_empty() && long_blocked.is_empty() && waits.is_empty() && deadlocks.is_empty() {
         lines.push("异常：无".to_string());
     } else {
         lines.push("异常:".to_string());
@@ -2883,6 +3040,11 @@ fn cmd_board(cli: &Cli) -> Result<Report> {
         }
         for (a, b) in &waits {
             lines.push(format!("  · 互等 {a} ↔ {b}：两边都在等对方回话，谁都不动"));
+        }
+        if !deadlocks.is_empty() {
+            for w in &deadlocks {
+                lines.push(format!("  {} ——找主理人裁决，别互相等", w.text));
+            }
         }
     }
 
@@ -2930,6 +3092,7 @@ fn cmd_board(cli: &Cli) -> Result<Report> {
                 "code": code, "title": title, "owner": owner
             })).collect::<Vec<_>>(),
             "mutual_waits": waits.iter().map(|(a, b)| json!({"a": a, "b": b})).collect::<Vec<_>>(),
+            "deadlock_warnings": deadlocks,
             "notes_pending": pending,
         }),
     })

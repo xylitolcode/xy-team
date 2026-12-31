@@ -16,6 +16,7 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (10, include_str!("../../migrations/0010_message_closed_loop.sql")),
     (11, include_str!("../../migrations/0011_steward.sql")),
     (12, include_str!("../../migrations/0012_rounds_notes.sql")),
+    (13, include_str!("../../migrations/0013_task_versions_deadlock.sql")),
 ];
 
 #[derive(Debug, Clone)]
@@ -141,6 +142,52 @@ mod tests {
             conn.query_row("SELECT root_id FROM messages WHERE id = 'm2'", [], |r| r.get(0)).unwrap();
         assert_eq!(root1, "m1", "根消息自己就是根");
         assert_eq!(root2, "m1", "回复要指回根，而不是指回自己");
+    }
+
+    #[test]
+    fn v13_backfills_task_versions_for_existing_tasks() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (version, sql) in MIGRATIONS {
+            if *version > 12 {
+                break;
+            }
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 12i64).unwrap();
+        conn.execute(
+            "INSERT INTO agents (id, name, role, capabilities, status, token_hash, last_seen_at, created_at)
+             VALUES ('a1', 'a1', NULL, '[]', 'idle', 'h1', 0, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tasks (id, code, title, status, assignee, created_by, created_at, updated_at)
+             VALUES ('t1', 'TASK-001', '老卡', 'in_progress', 'a1', 'a1', 0, 0)",
+            [],
+        )
+        .unwrap();
+
+        let report = migrate(&mut conn).unwrap();
+        assert_eq!(report.applied.first(), Some(&13));
+
+        let task_version: i64 = conn
+            .query_row("SELECT version FROM tasks WHERE id = 't1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(task_version, 1, "老任务升级后版本号是 1");
+
+        let (version, reason, snapshot): (i64, String, String) = conn
+            .query_row(
+                "SELECT version, reason, snapshot FROM task_versions WHERE task_id = 't1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(version, 1);
+        assert_eq!(reason, "建卡");
+        let snap: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+        assert_eq!(snap["title"], "老卡");
+        assert_eq!(snap["status"], "in_progress");
+        assert!(snap["acceptance"].is_array(), "验收标准应为数组: {snap}");
     }
 
     #[test]

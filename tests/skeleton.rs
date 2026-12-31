@@ -8,6 +8,7 @@ const EXPECTED_TABLES: &[&str] = &[
     "agent_tail_cursors",
     "agents",
     "counters",
+    "deadlock_watches",
     "decisions",
     "events",
     "idempotency",
@@ -20,6 +21,7 @@ const EXPECTED_TABLES: &[&str] = &[
     "task_dependencies",
     "task_participants",
     "task_rounds",
+    "task_versions",
     "tasks",
 ];
 

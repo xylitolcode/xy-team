@@ -299,6 +299,11 @@ team update apply --manifest x.json  # 走本地清单，离线用
 | lease_expires_at | INTEGER | 领卡租约到期时刻；NULL 表示无租约（schema v11） |
 | heartbeat_at | INTEGER | 最近一次 beat 续租时刻（schema v11） |
 | round | INTEGER | 当前轮次，老数据为 1（schema v12） |
+| version | INTEGER | 内容版本号：建卡为 1，每次 `task update` / `task append` +1（schema v13） |
+
+## 4.3.0 task_versions（schema v13 新增）
+
+每次内容变更一行快照：`id / task_id / version / snapshot（整卡内容 JSON）/ changed（字段名 JSON 数组）/ reason / changed_by / changed_at`，`UNIQUE(task_id, version)`。迁移 0013 为存量任务回填 v1（reason「建卡」）。`deadlock_watches`（schema v13）记录互锁信号计数：`pair_key / kind / parties / first_seen_at / last_seen_at / hits / warned_at`。
 
 索引：`(status, priority)`、`(assignee, status)`、`parent_id`、`milestone_id`、租约到期时间（部分索引，`lease_expires_at IS NOT NULL`）。
 
@@ -722,7 +727,8 @@ TASK_CREATED  TASK_ASSIGNED  TASK_CLAIMED  TASK_STARTED
 TASK_BLOCKED  TASK_SUBMITTED  TASK_REVIEW_STARTED  TASK_REJECTED
 TASK_COMPLETED  TASK_CANCELLED  TASK_RELEASED
 TASK_PARTICIPANT_JOINED  TASK_PARTICIPANT_LEFT
-TASK_LEASE_EXPIRED  TASK_UNBLOCKED  TASK_APPENDED
+TASK_LEASE_EXPIRED  TASK_UNBLOCKED  TASK_APPENDED  TASK_UPDATED
+DEPENDENCY_CYCLE_BLOCKED  DEADLOCK_WARNING
 
 MESSAGE_CREATED  MESSAGE_REPLIED  MESSAGE_ACKNOWLEDGED  MESSAGE_RESOLVED
 MESSAGE_DECLINED  MESSAGE_CLOSED
@@ -1155,11 +1161,34 @@ team tick              # 真正执行
 team tick --dry-run    # 只看会做什么，不动库
 ```
 
-按固定顺序做五件事：回收过期租约 → 解开依赖已满足的 `blocked` → 报出阻塞超 20 分钟且没登记依赖的卡 → 报消息层的互等 → 列出当前可领的卡。
+按固定顺序做六件事：回收过期租约 → 解开依赖已满足的 `blocked` → 报出阻塞超 20 分钟且没登记依赖的卡 → 报消息层的互等 → 互锁信号按阈值升级为 `DEADLOCK_WARNING` → 列出当前可领的卡。
 
 - 权限：主理人或 `human`。它是**编排**动作，不审代码。
 - 回收与解锁都会发通知，谁的事谁收到。
 - 互等只报不自动解：两边都挂着时，由人决定改派、拆卡还是降级。工具替它猜，容易把「有人在认真等一个答案」误判成死锁。
+
+### 互锁告警（只报不自动解，禁止推脱话术）
+
+三类信号记在 `deadlock_watches`（schema v13）：`cycle`（`depend` 成环尝试，环本身当场拒、不落库）、`mutual_wait`（消息层互等）、`blocked_pair`（两张 `blocked` 卡的 `block_reason` 互相引用对方任务号且未登记依赖）。
+
+- 阈值在 `.agent-team/config.toml` 的 `[deadlock]`：`warn_after_minutes`（默认 10）、`warn_repeats`（默认 2）。同一对信号在窗口内重复出现达到 `warn_repeats`，或首次出现后持续 `warn_after_minutes` 仍未解，即升级。
+- 升级时写一次 `DEADLOCK_WARNING` 事件（payload 带 kind / parties / hits / elapsed_secs / text / advice），通知当事双方与主理人；`tick` 输出「⚠ 互锁告警 N 对」，`board` 异常段展示 `⚠ 互锁 …`。不自动解：裁决权在主理人（改派 / 拆卡 / 调序），裁决不了由主理人向用户汇报。
+- 固定话术：禁止「让对方先完成、自己再来」的推脱；正确动作是先 `msg send --to 主理人 --type question --expects "要个裁决"`。
+- `task block --reason` 里提到别的任务号、本卡却没登记对它的依赖时，输出警告并提示 `team task depend <本卡> <对方>`（只提示，不自动登记）。
+- `depend` 成环错误带环路径 + 升级指引，每次被拒的尝试写 `DEPENDENCY_CYCLE_BLOCKED` 事件并计数。
+
+### 修改任务与版本历史（task update / history，schema v13）
+
+```bash
+team task update TASK-012 --priority high --title "新标题" --reason "用户要求先上手机号登录"
+team task history TASK-012              # 所有版本：谁、何时、改了什么、为什么
+team task history TASK-012 --version 2  # 第 2 版完整快照
+```
+
+- `tasks.version` 建卡为 1；每次 `update` / `append` 版本 +1 并写一条 `task_versions` 快照（整卡内容 JSON + changed 字段名数组 + reason + changed_by + changed_at）。迁移 0013 为存量任务回填 v1（reason「建卡」）。
+- `update` 可改 title / description / acceptance（整套替换）/ priority / role / review_mode；`--reason` 必填（≤200 字）；无字段实际变化拒绝；权限同 append；`submitted` / `reviewing` 拒绝、`completed` 提示走 `append`、`cancelled` 不可改；写 `TASK_UPDATED` 事件并通知负责人、创建者、参与者与主理人。`task show` 显示 `版本 vN`。
+- 字数上限（`USAGE_ERROR` 说明超多少 / 上限多少，旧数据不追溯）：title ≤40、description ≤500、acceptance 每条 ≤100 且 ≤8 条（不能空条目）、update `--reason` ≤200、append `--what` ≤280、note ≤200。
+- 子任务：任务范围内的补充一律 `task create --parent` 挂子任务；超出原范围的才另开新卡。
 
 ### 续轮（task append / rounds）
 
@@ -1194,7 +1223,7 @@ team note triage a1b2c3 append --as "用户确认并入本轮"  # 主理人或 h
 team board          # 加 --format json 给 agent 解析
 ```
 
-输出五段：主理人是谁、当前目标与验收、`进行中 / 可领 / 阻塞 / 待验收` 计数、异常（租约过期、长时间阻塞、互等）、待定性备注。只读、免身份；它不是「你该干什么」，后者自己从可领列表里挑。`join` 后的首屏提示也指向这里。
+输出五段：主理人是谁、当前目标与验收、`进行中 / 可领 / 阻塞 / 待验收` 计数、异常（租约过期、长时间阻塞、互等、互锁告警）、待定性备注。只读、免身份；它不是「你该干什么」，后者自己从可领列表里挑。`join` 后的首屏提示也指向这里。
 
 ---
 

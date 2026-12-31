@@ -4,8 +4,8 @@ use crate::error::{AppError, ErrorCode, Result};
 use crate::events;
 use crate::util::now_ts;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use serde::Serialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 pub const PRIORITIES: &[&str] = &["low", "normal", "high", "urgent"];
 
@@ -151,6 +151,8 @@ pub struct Task {
     pub participants: Vec<Participant>,
     /// 第几轮。round 1 是原始需求，之后每追加一次 +1
     pub round: i64,
+    /// 内容版本号。建卡为 1，每次 update / append 加 1；每次变更都有快照
+    pub version: i64,
 }
 
 impl Task {
@@ -191,7 +193,7 @@ const COLS: &str = "t.id, t.code, t.parent_id, t.title, t.description, t.role, t
                     (SELECT COUNT(*) FROM tasks c WHERE c.parent_id = t.id) AS subtask_total,
                     (SELECT COUNT(*) FROM tasks c WHERE c.parent_id = t.id
                        AND c.status NOT IN ('completed', 'cancelled')) AS subtask_open,
-                    t.lease_expires_at, t.heartbeat_at, t.round";
+                    t.lease_expires_at, t.heartbeat_at, t.round, t.version";
 
 fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
     let criteria: String = row.get(9)?;
@@ -225,6 +227,7 @@ fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         lease_expires_at: row.get(26)?,
         heartbeat_at: row.get(27)?,
         round: row.get(28)?,
+        version: row.get(29)?,
         participants: Vec::new(),
     })
 }
@@ -379,6 +382,112 @@ fn validate_priority(priority: &str) -> Result<()> {
     }
 }
 
+// ---------------------------------------------------------------- 字数上限
+
+/// 任务卡的说明都有字数上限：写不下就说明该拆卡或另开一张，
+/// 而不是把一张卡写成需求文档。旧数据不追溯，只约束新写入。
+pub const TITLE_MAX: usize = 40;
+pub const DESCRIPTION_MAX: usize = 500;
+pub const ACCEPTANCE_ITEM_MAX: usize = 100;
+pub const ACCEPTANCE_MAX: usize = 8;
+/// task update 的 --reason 上限
+pub const UPDATE_REASON_MAX: usize = 200;
+
+fn check_len(field: &str, value: &str, max: usize) -> Result<()> {
+    let n = value.chars().count();
+    if n > max {
+        return Err(AppError::new(
+            ErrorCode::Usage,
+            format!("{field} {n} 字，超过上限 {max}（多 {} 字）；写精确一点", n - max),
+        ));
+    }
+    Ok(())
+}
+
+/// 建卡与 update 共用的内容校验
+fn validate_content(title: &str, description: &str, acceptance: &[String]) -> Result<()> {
+    if title.trim().is_empty() {
+        return Err(AppError::new(ErrorCode::Usage, "任务标题不能为空"));
+    }
+    check_len("任务标题", title.trim(), TITLE_MAX)?;
+    check_len("描述", description, DESCRIPTION_MAX)?;
+    if acceptance.len() > ACCEPTANCE_MAX {
+        return Err(AppError::new(
+            ErrorCode::Usage,
+            format!("验收标准 {} 条，超过上限 {ACCEPTANCE_MAX} 条", acceptance.len()),
+        ));
+    }
+    for item in acceptance {
+        if item.trim().is_empty() {
+            return Err(AppError::new(ErrorCode::Usage, "验收标准不能有空条目"));
+        }
+        check_len("验收标准每一条", item, ACCEPTANCE_ITEM_MAX)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- 版本快照
+
+/// 一张卡在某个版本时的内容。用于 task_versions.snapshot。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskSnapshot {
+    pub title: String,
+    pub description: String,
+    pub role: Option<String>,
+    pub priority: String,
+    pub acceptance: Vec<String>,
+    pub review_mode: String,
+    pub milestone: Option<String>,
+    pub parent: Option<String>,
+    pub round: i64,
+    pub status: String,
+}
+
+impl TaskSnapshot {
+    fn of(task: &Task) -> Self {
+        Self {
+            title: task.title.clone(),
+            description: task.description.clone(),
+            role: task.role.clone(),
+            priority: task.priority.clone(),
+            acceptance: task.acceptance_criteria.clone(),
+            review_mode: task.review_mode.clone(),
+            milestone: task.milestone_code.clone(),
+            parent: task.parent_code.clone(),
+            round: task.round,
+            status: task.status.clone(),
+        }
+    }
+}
+
+/// 写一条版本快照。调用方必须保证 task.version 已经是新的版本号。
+fn record_version(
+    conn: &Connection,
+    task: &Task,
+    changed: &[String],
+    reason: &str,
+    actor_id: &str,
+    at: i64,
+) -> Result<()> {
+    let snapshot = serde_json::to_string(&TaskSnapshot::of(task)).unwrap_or_else(|_| "{}".into());
+    let changed = serde_json::to_string(changed).unwrap_or_else(|_| "[]".into());
+    conn.execute(
+        "INSERT INTO task_versions (id, task_id, version, snapshot, changed, reason, changed_by, changed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            uuid::Uuid::new_v4().to_string(),
+            task.id,
+            task.version,
+            snapshot,
+            changed,
+            reason,
+            actor_id,
+            at
+        ],
+    )?;
+    Ok(())
+}
+
 /// 建任务需要的全部输入。参数一多就用结构体，免得调用点靠位置猜意思
 pub struct NewTask<'a> {
     pub title: &'a str,
@@ -395,9 +504,7 @@ pub struct NewTask<'a> {
 }
 
 pub fn create(conn: &mut Connection, actor: &Agent, new: &NewTask<'_>) -> Result<Task> {
-    if new.title.trim().is_empty() {
-        return Err(AppError::new(ErrorCode::Usage, "任务标题不能为空"));
-    }
+    validate_content(new.title, new.description, new.acceptance)?;
     validate_priority(new.priority)?;
     if !REVIEW_MODES.contains(&new.review_mode) {
         return Err(AppError::new(
@@ -472,6 +579,10 @@ pub fn create(conn: &mut Connection, actor: &Agent, new: &NewTask<'_>) -> Result
         params![uuid::Uuid::new_v4().to_string(), id, new.title.trim(), actor.id, now],
     )?;
 
+    // 建卡即 v1：第一份快照，理由写「建卡」
+    let created = get(&tx, &code)?;
+    record_version(&tx, &created, &[], "建卡", &actor.id, now)?;
+
     let event_id = events::append(
         &tx,
         "TASK_CREATED",
@@ -509,9 +620,8 @@ pub fn create(conn: &mut Connection, actor: &Agent, new: &NewTask<'_>) -> Result
     }
     events::notify(&tx, event_id, &recipients)?;
 
-    let task = get(&tx, &code)?;
     tx.commit()?;
-    Ok(task)
+    Ok(created)
 }
 
 /// 直接子任务，按创建顺序
@@ -1514,6 +1624,7 @@ pub fn append(conn: &mut Connection, actor: &Agent, reference: &str, what: &str)
         // 上一轮的完成记录留在 events 与 rounds 里，不会丢。
         tx.execute(
             "UPDATE tasks SET status='available', assignee=NULL, round=?1, updated_at=?2,
+                             version=version+1,
                              block_reason=NULL, lease_expires_at=NULL, heartbeat_at=NULL,
                              submitted_at=NULL, completed_at=NULL, completed_by=NULL
              WHERE id=?3 AND status='completed'",
@@ -1521,10 +1632,14 @@ pub fn append(conn: &mut Connection, actor: &Agent, reference: &str, what: &str)
         )?;
     } else {
         tx.execute(
-            "UPDATE tasks SET round=?1, updated_at=?2 WHERE id=?3",
+            "UPDATE tasks SET round=?1, updated_at=?2, version=version+1 WHERE id=?3",
             params![round, now, task.id],
         )?;
     }
+
+    // 每追加一轮也是一次内容变更：版本 +1，写快照，what 就是理由
+    let updated = get(&tx, &task.code)?;
+    record_version(&tx, &updated, &["round".to_string()], what, &actor.id, now)?;
 
     let event_id = events::append(
         &tx,
@@ -1535,6 +1650,7 @@ pub fn append(conn: &mut Connection, actor: &Agent, reference: &str, what: &str)
         json!({
             "code": task.code,
             "round": round,
+            "version": updated.version,
             "what": what,
             "from": from,
             "revived": revived,
@@ -1554,7 +1670,256 @@ pub fn append(conn: &mut Connection, actor: &Agent, reference: &str, what: &str)
     recipients.dedup();
     events::notify(&tx, event_id, &recipients)?;
 
-    let updated = get(&tx, &task.code)?;
     tx.commit()?;
     Ok(updated)
+}
+
+// ---------------------------------------------------------------- 修改任务（update）与版本历史
+
+/// 一次 update 要改的字段。None = 不动；Some = 改成这个值（相同会被忽略、全相同会拒）。
+#[derive(Debug, Clone, Default)]
+pub struct TaskPatch<'a> {
+    pub title: Option<&'a str>,
+    pub description: Option<&'a str>,
+    /// 给了就是整套替换验收标准
+    pub acceptance: Option<&'a [String]>,
+    pub priority: Option<&'a str>,
+    pub role: Option<&'a str>,
+    pub review_mode: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FieldChange {
+    pub field: String,
+    pub from: Value,
+    pub to: Value,
+}
+
+/// 改任务内容：必须写理由，版本 +1，写快照，通知相关人。
+///
+/// 只改内容字段（title / description / acceptance / priority / role / review_mode）；
+/// 状态流转、负责人、父任务、里程碑各有自己的命令，不从这里走。
+pub fn update(
+    conn: &mut Connection,
+    actor: &Agent,
+    reference: &str,
+    reason: &str,
+    patch: &TaskPatch<'_>,
+) -> Result<(Task, Vec<FieldChange>)> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err(AppError::new(
+            ErrorCode::Usage,
+            "task update 必须带 --reason：为什么改，事后复盘靠它",
+        ));
+    }
+    check_len("修改理由", reason, UPDATE_REASON_MAX)?;
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get(&tx, reference)?;
+
+    let mine = task.assignee.as_deref() == Some(actor.id.as_str());
+    if !mine && !can_orchestrate(&tx, actor, &task.created_by)? {
+        return Err(AppError::new(
+            ErrorCode::PermissionDenied,
+            format!(
+                "{} 不是由 {} 负责。想改内容：负责人/创建者/主理人可以直接 update，\
+                 其他情况用 `team task note {} --body \"...\"` 留一条，等主理人定性",
+                task.code, actor.name, task.code
+            ),
+        ));
+    }
+
+    match task.status.as_str() {
+        "submitted" | "reviewing" => {
+            return Err(AppError::new(
+                ErrorCode::TaskStateInvalid,
+                format!("{} 正在验收，先验收或退回（complete / reject）再改内容", task.code),
+            ));
+        }
+        "completed" => {
+            return Err(AppError::new(
+                ErrorCode::TaskStateInvalid,
+                format!(
+                    "{} 已完成。要接着改内容用 `team task append {} --what \"...\"`，\
+                     会把它复活成新的一轮",
+                    task.code, task.code
+                ),
+            ));
+        }
+        "cancelled" => {
+            return Err(AppError::new(
+                ErrorCode::TaskStateInvalid,
+                format!("{} 已取消，改内容没有意义：另开一张说得更清楚的", task.code),
+            ));
+        }
+        _ => {}
+    }
+
+    // 先把目标值都算出来（没给的保持原值），再统一校验、逐字段比对
+    let new_title = patch.title.map(|t| t.trim().to_string()).unwrap_or_else(|| task.title.clone());
+    let new_description = patch
+        .description
+        .map(|d| d.to_string())
+        .unwrap_or_else(|| task.description.clone());
+    let new_acceptance = patch
+        .acceptance
+        .map(|a| a.to_vec())
+        .unwrap_or_else(|| task.acceptance_criteria.clone());
+    let new_priority = patch.priority.map(|p| p.to_string()).unwrap_or_else(|| task.priority.clone());
+    let new_role_raw = patch
+        .role
+        .map(|r| r.to_string())
+        .unwrap_or_else(|| task.role.clone().unwrap_or_default());
+    let new_review = patch.review_mode.map(|r| r.to_string()).unwrap_or_else(|| task.review_mode.clone());
+
+    validate_content(&new_title, &new_description, &new_acceptance)?;
+    validate_priority(&new_priority)?;
+    if !REVIEW_MODES.contains(&new_review.as_str()) {
+        return Err(AppError::new(
+            ErrorCode::Usage,
+            format!("审核方式必须是 {} 之一，收到 {new_review}", REVIEW_MODES.join(" / ")),
+        ));
+    }
+    if patch.role.is_some() && new_role_raw.trim().is_empty() {
+        return Err(AppError::new(ErrorCode::Usage, "角色不能是空字符串；不改角色就别传 --role"));
+    }
+    let new_role = if new_role_raw.trim().is_empty() {
+        None
+    } else {
+        Some(new_role_raw.trim().to_string())
+    };
+
+    let mut changes: Vec<FieldChange> = Vec::new();
+    if new_title != task.title {
+        changes.push(FieldChange { field: "title".into(), from: json!(task.title), to: json!(new_title) });
+    }
+    if new_description != task.description {
+        changes.push(FieldChange {
+            field: "description".into(),
+            from: json!(task.description),
+            to: json!(new_description),
+        });
+    }
+    if new_acceptance != task.acceptance_criteria {
+        changes.push(FieldChange {
+            field: "acceptance".into(),
+            from: json!(task.acceptance_criteria),
+            to: json!(new_acceptance),
+        });
+    }
+    if new_priority != task.priority {
+        changes.push(FieldChange { field: "priority".into(), from: json!(task.priority), to: json!(new_priority) });
+    }
+    if new_role != task.role {
+        changes.push(FieldChange { field: "role".into(), from: json!(task.role), to: json!(new_role) });
+    }
+    if new_review != task.review_mode {
+        changes.push(FieldChange {
+            field: "review_mode".into(),
+            from: json!(task.review_mode),
+            to: json!(new_review),
+        });
+    }
+
+    if changes.is_empty() {
+        return Err(AppError::new(
+            ErrorCode::Usage,
+            "没有任何字段实际变化：update 至少要改一项（--title / --description / --accept / --priority / --role / --review）",
+        ));
+    }
+
+    let now = now_ts();
+    let criteria = serde_json::to_string(&new_acceptance).unwrap_or_else(|_| "[]".into());
+    tx.execute(
+        "UPDATE tasks SET title=?1, description=?2, priority=?3, role=?4,
+                          acceptance_criteria=?5, review_mode=?6,
+                          updated_at=?7, version=version+1
+         WHERE id=?8",
+        params![
+            new_title,
+            new_description,
+            new_priority,
+            new_role,
+            criteria,
+            new_review,
+            now,
+            task.id
+        ],
+    )?;
+
+    let updated = get(&tx, &task.code)?;
+    let changed_fields: Vec<String> = changes.iter().map(|c| c.field.clone()).collect();
+    record_version(&tx, &updated, &changed_fields, reason, &actor.id, now)?;
+
+    let event_id = events::append(
+        &tx,
+        "TASK_UPDATED",
+        &actor.id,
+        "task",
+        &task.id,
+        json!({
+            "code": task.code,
+            "version": updated.version,
+            "reason": reason,
+            "changed": changes,
+        }),
+    )?;
+
+    let mut recipients = vec![task.created_by.clone()];
+    if let Some(assignee) = &task.assignee {
+        recipients.push(assignee.clone());
+    }
+    recipients.extend(task.participants.iter().map(|p| p.agent_id.clone()));
+    if let Some(steward) = crate::steward::steward_id(&tx)? {
+        recipients.push(steward);
+    }
+    recipients.retain(|r| r != &actor.id);
+    recipients.sort();
+    recipients.dedup();
+    events::notify(&tx, event_id, &recipients)?;
+
+    tx.commit()?;
+    Ok((updated, changes))
+}
+
+/// 一条版本历史
+#[derive(Debug, Clone, Serialize)]
+pub struct VersionEntry {
+    pub version: i64,
+    pub reason: String,
+    pub changed: Vec<String>,
+    pub changed_by: String,
+    pub changed_by_name: Option<String>,
+    pub changed_at: i64,
+    pub snapshot: Value,
+}
+
+/// 这张卡的所有版本，从 v1 到当前版本
+pub fn history(conn: &Connection, task: &Task) -> Result<Vec<VersionEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT v.version, v.reason, v.changed, v.changed_by,
+                (SELECT name FROM agents WHERE agents.id = v.changed_by), v.changed_at, v.snapshot
+           FROM task_versions v
+          WHERE v.task_id = ?1
+          ORDER BY v.version ASC",
+    )?;
+    let rows = stmt.query_map(params![task.id], |row| {
+        let changed_raw: String = row.get(2)?;
+        let snapshot_raw: String = row.get(6)?;
+        Ok(VersionEntry {
+            version: row.get(0)?,
+            reason: row.get(1)?,
+            changed: serde_json::from_str(&changed_raw).unwrap_or_default(),
+            changed_by: row.get(3)?,
+            changed_by_name: row.get(4)?,
+            changed_at: row.get(5)?,
+            snapshot: serde_json::from_str(&snapshot_raw).unwrap_or(Value::Null),
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
 }

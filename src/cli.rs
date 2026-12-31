@@ -500,6 +500,35 @@ pub enum TaskCmd {
         #[arg(long)]
         body: Option<String>,
     },
+    /// 修改任务内容：必须写理由（--reason），版本号 +1，旧版本自动留快照
+    Update {
+        task: String,
+        /// 为什么改（必填，200 字以内）：用户改主意了、范围变了、验收口径不对…
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        /// 验收条件，可重复；给了就是整套替换（最多 8 条，每条 100 字内）
+        #[arg(long = "accept", value_name = "TEXT")]
+        acceptance: Vec<String>,
+        #[arg(long)]
+        priority: Option<String>,
+        #[arg(long)]
+        role: Option<String>,
+        /// 审核方式：cross / self / auto
+        #[arg(long = "review", value_name = "MODE")]
+        review_mode: Option<String>,
+    },
+    /// 看这张卡的版本历史；带 --version N 看某一版的完整快照
+    #[command(disable_version_flag = true)]
+    History {
+        task: String,
+        /// 看第 N 版的完整快照
+        #[arg(long)]
+        version: Option<i64>,
+    },
     /// 转让任务：把负责人换成别人。已开工也能转，必须写原因
     Transfer {
         task: String,
