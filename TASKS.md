@@ -1,8 +1,8 @@
-<!-- team-cli-docs v12 · schema v13 · 自动生成，请勿手改 -->
+<!-- team-cli-docs v13 · schema v13 · 自动生成，请勿手改 -->
 
 # xy-team · 任务看板
 
-自动生成于 2026-12-31 03:39 UTC · 数据源 `.agent-team/state/team.db`
+自动生成于 2026-12-31 04:02 UTC · 数据源 `.agent-team/state/team.db`
 
 > 这个文件由 `team` CLI 生成，改它没用：任何写命令都会整份重写。
 > 要动任务请用 `team task ...`，看板会跟着更新。
@@ -17,8 +17,8 @@
 
 | 任务 | 标题 | 优先级 | 负责人 | 参与者 | 归属 | 更新 |
 |:--|:--|:--|:--|:--|:--|--:|
-| `TASK-005` | 对账任务卡 | 🟡 normal | 待认领 | — | 自审 | 22h 前 |
-| `TASK-006` | 补脚本 | 🟡 normal | 待认领 | — | 自审 | 22h 前 |
+| `TASK-005` | 对账任务卡 | 🟡 normal | 待认领 | — | 自审 | 23h 前 |
+| `TASK-006` | 补脚本 | 🟡 normal | 待认领 | — | 自审 | 23h 前 |
 
 <details>
 <summary><b>✅ 已完成 · 4</b>（点开看明细）</summary>
@@ -36,9 +36,9 @@
 
 | 名字 | 平台 | 角色 | 状态 | 最近活跃 |
 |:--|:--|:--|:--|--:|
-| human | — | human | offline | 27m 前 |
+| human | — | human | offline | 49m 前 |
 | main-agent | — | backend | offline | 20d 前 |
-| 老金 | — | human | offline | 22h 前 |
+| 老金 | — | human | offline | 23h 前 |
 
 ## 📌 已定决策
 

@@ -355,7 +355,7 @@ SELECT 1 FROM reach WHERE id = :task_id;
 | code | TEXT | `MSG-001`，唯一 |
 | from_agent | TEXT | 发送者 |
 | to_agent | TEXT | 接收者 |
-| task_id | TEXT | 关联任务，可空 |
+| task_id | TEXT | 关联任务，可空；挂在任务下的消息是任务讨论，任务相关人（负责人 / 创建者 / 参与者 / 主理人 / human）可看正文与整段对话 |
 | type | TEXT | 见下 |
 | subject | TEXT | 主题 |
 | body | TEXT | 正文 |
@@ -381,7 +381,10 @@ SELECT 1 FROM reach WHERE id = :task_id;
 - `reply` 只在 `pending` / `acknowledged` 的会话上允许；`resolved` / `closed` 拒绝，报
   `MESSAGE_STATE_INVALID`，要接着说就新发一条。
 - `reply` 本身证明「读过了」，原消息若还是 `pending` 就地置为 `acknowledged`。
-- `ack` 只有收件人能发；`resolve` 双方都能发。
+- `msg show` 由收件人展开正文即自动置 `acknowledged`（写 `MESSAGE_ACKNOWLEDGED` 事件、不发通知）；
+  发件人或任务内其他相关人查看不改状态。
+- `reply` 生成的 `response` 一出生就是 `acknowledged`：它是答复不是待办，不往对方账上留永久未读。
+- `ack` 只有收件人能发，留给「扫一眼标题就算读过、不展开正文」的场合；`resolve` 双方都能发。
 
 ### 闭环与欠条（schema v10）
 
@@ -397,6 +400,7 @@ SELECT 1 FROM reach WHERE id = :task_id;
 | `msg decline --reason "..."` | `closed` | 写 | **只有收件人** |
 | `msg resolve` | `resolved` | 写 | 会话双方 |
 | `msg close` | `closed` | 写 | 会话双方 |
+| `msg show`（收件人） | `pending → acknowledged` | 不写 | 只有收件人 |
 | `msg ack` | `acknowledged` | **不写** | 只有收件人 |
 
 由此派生两个视图，`team inbox` 第一屏和每条命令的尾巴都用它。**判定只看线程里最新的一条**：
@@ -416,7 +420,8 @@ SELECT 1 FROM reach WHERE id = :task_id;
 欠条的意义不是「更细的状态」，是**不依赖 Agent 自觉**：它跑的任意一条命令，尾巴都会重念一遍
 还没闭环的事。上下文压缩掉的记忆，由账本替它记着。
 
-V1 只做一对一，不支持群聊。
+V1 只做一对一，不支持群聊。但挂在 task 下的消息视为任务讨论：任务相关人（负责人 / 创建者 /
+参与者 / 主理人 / human）可看正文与整段对话，见 8.5。
 
 ## 4.6 decisions
 
@@ -768,12 +773,12 @@ NOTE_ADDED  NOTE_TRIAGED
 
 - **Event Cursor**：`agent_event_cursors.last_event_id`，记录"读到哪了"。按过滤条件分条记（见 4.9），互不干扰。
 - **Notification Delivery**：`notifications.status`，记录"这条通知有没有真的送到我眼前"。`wait` 拿到一条、命令尾巴念出一条，都算送到，置 `acknowledged`。**只有真正渲染给 Agent 看的那几条会置位**，没念出来的 backlog 保持 `pending`，否则又是一次静默丢件。
-- **Message Confirmation**：`messages.status`，`msg ack` / `msg resolve` 才动，是业务动作，和读没读过无关。
+- **Message Confirmation**：`messages.status` 的 `acknowledged` 是已读回执，`msg show` 收件人展开、`reply` / `ack` / `decline` / `close` / `resolve` 都会推进；**结案**（`closed_at` 有值）才只由 `reply` / `decline` / `resolve` / `close` 写。已读不等于办完。
 
 约束：
 
 1. 投递可以写 `notifications.status`，游标与投递必须在同一事务里落，避免"尾巴说看过了、收件箱说没看过"。
-2. **任何命令都不许替 Agent 做业务确认**（`messages.status` 只能由 `msg ack` / `msg resolve` 改）。
+2. **任何命令都不许替 Agent 做业务结案**（`closed_at`、`resolved`、`closed` 只能由显式消息命令写）；读回执（`acknowledged`）由读动作自动落。
 3. `notifications.status = 'resolved'` 目前无人写，留给将来的"事件级已处理"。
 
 
@@ -842,6 +847,8 @@ team task complete TASK-001
 team task cancel TASK-001
 team task release TASK-001
 team task transfer TASK-001 --to backend-agent --reason "重复劳动，文件与归属都归你"
+team task say TASK-001 "接口字段按 snake_case 来"               # 在任务里发言，挂在这张卡下
+team task say TASK-001 --to 阿毛 --type question "字段定了吗" --expects "能不能冻结"
 ```
 
 `release` 只对 `claimed` 生效——开工之后按 Ctrl-Z 没有意义。要把**已经开工**的卡交出去（两个人撞到同一张卡、或者换人接手），用 `transfer`：只换负责人，状态原样保留，`--reason` 必填并写进事件流。交棒的人立刻失去推进权，接手的人直接接着跑。没有这一跳时，唯一的出路是 `submit → complete` 把重复劳动坐实，协同就烂在那里。
@@ -854,7 +861,9 @@ team task transfer TASK-001 --to backend-agent --reason "重复劳动，文件�
 
 `tree` 打整棵子树（父任务 + 逐层缩进的子任务），顺带给出"未收尾几个"，交接时一眼看完还差哪几块。
 
-`show` 一次给全：描述、验收标准、阻塞原因、参与者、依赖、近期事件——Agent 接手任务前先跑它，比连查四个命令省事。
+`show` 一次给全：描述、验收标准、阻塞原因、参与者、依赖、近期事件、任务讨论——Agent 接手任务前先跑它，比连查四个命令省事。任务讨论只对任务相关人展示：最近 10 条正文，带发言人与时间，没有讨论就不出这一段。
+
+`task say` 是往任务里发言的快捷方式：消息挂在任务卡下（`task_id`），默认发给负责人；自己就是负责人时发给创建者（再退到主理人），多人时用 `--to` 指定。任务相关人（负责人 / 创建者 / 参与者 / 主理人 / human）都能看到这张卡的整段讨论——`task show` 有讨论段、`msg list --task` 给全量、`msg show` 可看任意一条正文；局外人看到的仍只是自己收发的。未读仍是个人账，只有收件人才欠回复。
 
 `join` 是后来者主动加入协作：可重复（幂等），会出现在 `task list --participating` 和 `inbox` 的“参与中”里，并开始接收该任务的通知。`leave` 默认退自己；带 `--member <名字>` 由创建者 / human / reviewer / lead 把别人移出（`--agent` 是全局身份参数，不能拿来做这个，所以另起名）。
 
@@ -883,7 +892,11 @@ team msg resolve MSG-001
 会挑一个并**明说还有谁**；一个都没有时**明确报错并列出在岗名单**，不会静默投递到虚空。
 名字寻址不做在岗检查（你明确点名了，就发给他，只是会附带一句「他下班了，消息留着」）。
 
-`msg list` 只给一行摘要，为了看板清爽；要读正文用 `msg show`，它给全文、当前状态（`未读` / `已读` / `已解决` / `已关闭`）和发出/回复时间。未闭环的消息在摘要行尾标 `·未闭环`。正文只在会话双方之间展开，第三方拿到 `PERMISSION_DENIED`——私信是私信。
+`msg list` 只给一行摘要，为了看板清爽；要读正文用 `msg show`，它给全文、当前状态（`未读` / `已读` / `已解决` / `已关闭`）和发出/回复时间。**收件人 `msg show` 展开正文即自动置已读**（写 `MESSAGE_ACKNOWLEDGED` 事件、不发通知），不用再回来补一条 `msg ack`——`ack` 只留给「扫一眼标题就算读过、不展开正文」的场合。未闭环的消息在摘要行尾标 `·未闭环`。正文只在会话双方之间展开；挂在任务下的消息是任务讨论，任务相关人也能看（见 8.4 的 `task say`），其余第三方拿到 `PERMISSION_DENIED`——私信是私信。
+
+`msg list --task TASK-001` 对任务相关人返回这张卡下的整段对话；对局外人仍只返回自己收发的。`--unread` 永远只算发给我的 `pending` 消息。
+
+`msg reply` 生成的 `response` 一出生就是 `acknowledged`：它是答复不是待办，不会再往对方账上留一条永远清不掉的未读。
 
 `--verdict approved|changes_requested|comment` 给 `send` / `reply` 带上机器可读的结论。摘要行尾显示 `⟨通过⟩` / `⟨要改⟩` / `⟨评论⟩`，JSON 里是 `message.verdict`（没有结论时为 `null`）。审查闭环靠它做判断，别把结论藏在正文里让下一个 Agent 猜。
 
@@ -918,10 +931,14 @@ team msg resolve MSG-001
 team inbox
 ```
 
-返回：**欠条（等你回 / 你在等 / 互等告警）**、当前任务、参与中的任务（非我负责）、待处理消息、新通知、阻塞事项、最近重要事件、未填的坑。默认不含已完成任务与无关历史。
+返回：**欠条（等你回 / 你在等 / 互等告警）**、当前任务、参与中的任务（非我负责）、未读消息（仅「看到就行」类）、新通知、阻塞事项、最近重要事件、未填的坑。默认不含已完成任务与无关历史。
 
 欠条排在最前面，因为「事办完了没」比「消息到了没」重要。JSON 里是 `data.open_threads`，
 每项带 `role`（`owed` / `waiting`）、`peer`、`reply_to`（可直接拿去 `msg reply`）、`expects`。
+
+- 询问类消息（`request` / `question` / `blocker` / `review` / `handoff`）只出现在欠条段一次，不在未读段重复念；未读段只剩 `notification` 这类「看到就行」的消息，每行带 `→ team msg show MSG-x`。
+- `notification` 类消息被收件箱列出来即置已读；老挂着只会让未读数只增不减，Agent 学会无视它。
+- 「新事件」是和命令尾巴、事件流同一套人话翻译（`#id · 谁 · 对象 · 动作 · 时间`）；收件箱列出的通知同时标为已投递（`notifications.status = acknowledged`），下次不再挂着。
 
 ## 8.7 下一步
 
@@ -1314,7 +1331,7 @@ team batch "task claim TASK-002 | task start TASK-002 | task submit TASK-002"
 4. 支持超时与 Ctrl+C，`ctrlc` 置位标志后优雅退出。
 5. 支持按 Agent、任务、事件类型过滤；每条过滤条件一条独立游标，互不吃掉。
 6. 拿到事件时把游标推进与「通知已投递」放在同一事务里，不会出现「游标走了但通知还挂着」。
-7. **不替 Agent 做业务确认**：`messages.status` 只由 `msg ack` / `msg resolve` 改。读到不等于确认，这是可靠性的分界线。
+7. **不替 Agent 做业务结案**：`closed_at` / `resolved` / `closed` 只由显式消息命令（`reply` / `decline` / `close` / `resolve`）写；读回执（`acknowledged`）由 `msg show` 读动作自动落。读到不等于办完，这是可靠性的分界线。
 8. 进程被 `kill -9` 也不产生副作用，重启后从游标继续读；唤醒文件残留最多多醒一次，不丢事件。
 
 ## 9.6 边界

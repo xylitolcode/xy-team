@@ -135,6 +135,7 @@ const ACCESS_ROWS: &[(&str, IdentityNeed, &str)] = &[
     ("task.update", IdentityNeed::Required, "改内容要留是谁改的、为什么改"),
     ("task.history", IdentityNeed::Optional, "版本历史公开"),
     ("task.note", IdentityNeed::Required, "备注要记在提的人头上"),
+    ("task.say", IdentityNeed::Required, "在任务里发言得署名"),
     ("note.list", IdentityNeed::Optional, "待定性清单公开，谁都能看"),
     ("note.triage", IdentityNeed::Required, "定性是编排动作"),
     ("milestone.create", IdentityNeed::Required, "开里程碑要留创建者"),
@@ -245,6 +246,7 @@ fn identity_name(cmd: &Command) -> String {
             TaskCmd::Update { .. } => "task.update",
             TaskCmd::History { .. } => "task.history",
             TaskCmd::Note { .. } => "task.note",
+            TaskCmd::Say { .. } => "task.say",
         }
         .into(),
         Command::Note { cmd } => match cmd {
@@ -764,6 +766,7 @@ fn is_mutating(cmd: &Command) -> bool {
                 | TaskCmd::Append { .. }
                 | TaskCmd::Update { .. }
                 | TaskCmd::Note { .. }
+                | TaskCmd::Say { .. }
         ),
 
         Command::Msg { cmd } => !matches!(cmd, MsgCmd::List { .. } | MsgCmd::Show { .. }),
@@ -860,6 +863,7 @@ fn write_label(cmd: &Command) -> Option<&'static str> {
             TaskCmd::Append { .. } => "task.append",
             TaskCmd::Update { .. } => "task.update",
             TaskCmd::Note { .. } => "task.note",
+            TaskCmd::Say { .. } => "task.say",
             // 心跳不带幂等键：它只是把时间顶住，重放一次没有副作用
             TaskCmd::Beat { .. }
             | TaskCmd::Rounds { .. }
@@ -1498,7 +1502,7 @@ fn cmd_task(cli: &Cli, cmd: &TaskCmd) -> Result<Report> {
         }
         TaskCmd::Show { task } => {
             let t = tasks::get(&conn, task)?;
-            Ok(task_show_report(&conn, &t))
+            Ok(task_show_report(&conn, &t, identity.as_ref()))
         }
         TaskCmd::Join { task, role } => {
             let actor = auth::require_identity(&identity, &ctx.project_id)?;
@@ -1741,6 +1745,40 @@ fn cmd_task(cli: &Cli, cmd: &TaskCmd) -> Result<Report> {
                 data: json!({ "note": note }),
             })
         }
+        TaskCmd::Say { task, body, to, msg_type, subject, expects } => {
+            let actor = auth::require_identity(&identity, &ctx.project_id)?;
+            let t = tasks::get(&conn, task)?;
+            let body = read_body(body.as_deref(), "消息正文")?;
+            let to_name = match to {
+                Some(name) => name.clone(),
+                None => default_task_recipient(&conn, &t, actor)?,
+            };
+            let subject = if subject.trim().is_empty() {
+                subject_from_body(&body)
+            } else {
+                subject.clone()
+            };
+            let outcome = messages::send(
+                &mut conn,
+                actor,
+                &to_name,
+                msg_type,
+                Some(&t.code),
+                &subject,
+                &body,
+                None,
+                expects.as_deref(),
+            )?;
+            let msg = outcome.message;
+            let mut report = message_report(
+                format!("已发送 {} · 挂在 {} 下（任务相关人都能看）", msg.code, t.code),
+                &msg,
+            );
+            if let Some(note) = outcome.note {
+                report.text.push_str(&format!("\n{note}"));
+            }
+            Ok(report)
+        }
         TaskCmd::Depend { task, depends_on, dep_type } => {
             let actor = auth::require_identity(&identity, &ctx.project_id)?;
             let th = deadlock::Threshold::from_config(&ctx.config.deadlock);
@@ -1935,8 +1973,52 @@ fn single_task_report(lead: String, task: &Task) -> Report {
     }
 }
 
-fn task_show_report(conn: &rusqlite::Connection, task: &Task) -> Report {
+/// 任务讨论默认收件人：负责人 → 创建者 → 主理人（跳过自己）。
+fn default_task_recipient(
+    conn: &rusqlite::Connection,
+    task: &Task,
+    actor: &agents::Agent,
+) -> Result<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(id) = &task.assignee {
+        candidates.push(id.clone());
+    }
+    candidates.push(task.created_by.clone());
+    if let Ok(Some(id)) = steward::steward_id(conn) {
+        candidates.push(id);
+    }
+    for id in candidates {
+        if id != actor.id {
+            if let Some(agent) = agents::find_by_id(conn, &id)? {
+                return Ok(agent.name);
+            }
+        }
+    }
+    Err(AppError::new(
+        ErrorCode::Usage,
+        format!("{} 只有你自己，没有可发的人；用 --to 指定收件人", task.code),
+    ))
+}
+
+/// 没给 subject 时，拿正文首行当主题（最多 30 字）。
+fn subject_from_body(body: &str) -> String {
+    let line = body.lines().next().unwrap_or("").trim();
+    let short: String = line.chars().take(30).collect();
+    if short.chars().count() < line.chars().count() {
+        format!("{short}…")
+    } else {
+        short
+    }
+}
+
+fn task_show_report(
+    conn: &rusqlite::Connection,
+    task: &Task,
+    actor: Option<&agents::Agent>,
+) -> Report {
     let mut text = String::new();
+    let mut discussion: Vec<messages::Message> = Vec::new();
+    let mut discussion_total: i64 = 0;
     text.push_str(&format!("{}  {}\n", task.code, task.title));
     text.push_str(&format!(
         "状态 {} · 优先级 {} · 角色 {} · 负责人 {}\n",
@@ -2015,6 +2097,53 @@ fn task_show_report(conn: &rusqlite::Connection, task: &Task) -> Report {
         }
     }
 
+    // 任务讨论：挂在这张卡下的消息，任务相关人才看得到
+    if let Some(actor) = actor {
+        if messages::task_related(conn, actor, &task.id).unwrap_or(false) {
+            discussion_total = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE task_id = ?1",
+                    rusqlite::params![task.id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            discussion = messages::for_task(conn, &task.id, 10).unwrap_or_default();
+            if !discussion.is_empty() {
+                text.push_str(&format!(
+                    "\n讨论 {} 条（最近 {} 条 · team msg list --task {} 看全部 · team task say {} \"...\" 发言）\n",
+                    discussion_total,
+                    discussion.len(),
+                    task.code,
+                    task.code
+                ));
+                for m in &discussion {
+                    let from = m.from_name.clone().unwrap_or_else(|| m.from_agent.clone());
+                    let to = m.to_name.clone().unwrap_or_else(|| m.to_agent.clone());
+                    text.push_str(&format!(
+                        "  {} {} → {} [{}] · {}{}\n",
+                        m.code,
+                        from,
+                        to,
+                        m.msg_type,
+                        util::ago(m.created_at),
+                        if m.closed_at.is_some() { " · 已结案" } else { "" }
+                    ));
+                    // subject 默认取自正文首行时别再念一遍，免得正文重影
+                    let first_line = m.body.trim().lines().next().unwrap_or("").trim();
+                    let subject = m.subject.trim();
+                    let echoes_body =
+                        !subject.is_empty() && first_line.starts_with(subject.trim_end_matches('…'));
+                    if !subject.is_empty() && !echoes_body {
+                        text.push_str(&format!("    {subject}\n"));
+                    }
+                    for line in m.body.trim().lines() {
+                        text.push_str(&format!("    {line}\n"));
+                    }
+                }
+            }
+        }
+    }
+
     if let Ok(history) = conn
         .prepare("SELECT type, created_at FROM events WHERE entity_id = ?1 ORDER BY id DESC LIMIT 8")
         .and_then(|mut stmt| {
@@ -2034,7 +2163,10 @@ fn task_show_report(conn: &rusqlite::Connection, task: &Task) -> Report {
         }
     }
 
-    Report { text: text.trim_end().to_string(), data: json!({ "task": task }) }
+    Report {
+        text: text.trim_end().to_string(),
+        data: json!({ "task": task, "messages": discussion, "discussion_total": discussion_total }),
+    }
 }
 
 fn task_list_report(items: &[Task]) -> Report {
@@ -2445,9 +2577,9 @@ fn cmd_import(cli: &Cli, input: &std::path::Path, mode: &str, force: bool) -> Re
 
 fn cmd_inbox(cli: &Cli) -> Result<Report> {
     let ctx = project_ctx(cli)?;
-    let conn = open_db(&ctx)?;
+    let mut conn = open_db(&ctx)?;
     let actor = authenticate(&conn, &ctx, cli)?;
-    let boxed = views::inbox(&conn, &actor)?;
+    let mut boxed = views::inbox(&conn, &actor)?;
 
     let mut text = format!("收件箱 · {}\n", actor.name);
     if let Some(note) = actor.duty_note().filter(|_| actor.is_off_duty()) {
@@ -2460,17 +2592,39 @@ fn cmd_inbox(cli: &Cli) -> Result<Report> {
         // 欠条段自己不带尾换行，后面跟着的「未读消息」需要一行间隔
         text.push('\n');
     }
-    text.push_str(&format!("\n未读消息 {}\n", boxed.pending_messages.len()));
-    for msg in &boxed.pending_messages {
+    // 询问类消息已经在欠条段挂着，这里不再重复念一遍；
+    // 剩下来的是「看到就行」的消息（notification 等），每行带下一步命令
+    let unread: Vec<&messages::Message> = boxed
+        .pending_messages
+        .iter()
+        .filter(|m| !messages::needs_reply(&m.msg_type))
+        .collect();
+    text.push_str(&format!("\n未读消息 {}\n", unread.len()));
+    for msg in &unread {
         text.push_str(&format!(
-            "  {} · {} · {}\n",
+            "  {} · {} · {}   → team msg show {}\n",
             msg.code,
             msg.from_name.clone().unwrap_or_default(),
-            msg.subject
+            msg.subject,
+            msg.code
         ));
     }
-    if boxed.pending_messages.is_empty() {
+    if unread.is_empty() {
         text.push_str("  （无）\n");
+    }
+    // notification 类消息看到摘要就算读过：列出来即置已读，免得未读数只增不减
+    let mut acked_codes: Vec<String> = Vec::new();
+    for msg in &unread {
+        if msg.msg_type == "notification" {
+            if let Ok(updated) = messages::ack(&mut conn, &actor, &msg.code) {
+                acked_codes.push(updated.code);
+            }
+        }
+    }
+    for msg in &mut boxed.pending_messages {
+        if acked_codes.iter().any(|code| code == &msg.code) {
+            msg.status = "acknowledged".to_string();
+        }
     }
 
     text.push_str(&format!("\n任务 {}\n", boxed.current_tasks.len()));
@@ -2505,6 +2659,11 @@ fn cmd_inbox(cli: &Cli) -> Result<Report> {
     }
     if boxed.notifications.is_empty() {
         text.push_str("  （无）\n");
+    }
+    // 收件箱里列出来就算送到：标成已投递，下次不再挂着；
+    // 只动通知表，不推尾巴游标（尾巴和收件箱各记各的）
+    for notice in &boxed.notifications {
+        let _ = events::acknowledge_one(&conn, &actor.id, notice.event_id);
     }
 
     if !boxed.open_pits.is_empty() {
@@ -3364,13 +3523,19 @@ fn cmd_msg(cli: &Cli, cmd: &MsgCmd) -> Result<Report> {
             Ok(Report { text, data: json!({ "messages": items }) })
         }
         MsgCmd::Show { msg } => {
-            let m = messages::get(&conn, msg)?;
-            // 私信就该是私信：正文只在会话双方之间展开
-            if m.from_agent != actor.id && m.to_agent != actor.id {
+            let mut m = messages::get(&conn, msg)?;
+            // 私信只在会话双方之间展开；挂在任务下的消息是任务讨论，任务相关人也能看
+            let in_conversation = m.from_agent == actor.id || m.to_agent == actor.id;
+            let in_task_chat = messages::can_view_task_chat(&conn, &actor, &m)?;
+            if !in_conversation && !in_task_chat {
                 return Err(AppError::new(
                     ErrorCode::PermissionDenied,
                     format!("{} 不在 {} 的会话里，看不到正文", actor.name, m.code),
                 ));
+            }
+            // 读即已读：收件人展开正文就自动置 acknowledged，不用再回来补一条 msg ack
+            if m.to_agent == actor.id && m.status == "pending" {
+                m = messages::ack(&mut conn, &actor, &m.code)?;
             }
             let status = match m.status.as_str() {
                 "pending" => "未读",

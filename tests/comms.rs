@@ -276,3 +276,141 @@ fn send_warns_but_does_not_block_off_duty_recipient() {
     assert!(out.contains("下班"), "应提示对方不在岗:\n{out}");
     assert!(out.contains("MSG-001"), "消息本身仍然要发出去:\n{out}");
 }
+
+#[test]
+fn reading_a_message_marks_it_read_and_replies_are_born_read() {
+    let s = Sandbox::new("readreceipt");
+    s.init("comms");
+    s.join("human", "human");
+    s.join("backend", "backend");
+
+    s.send("human", &["--to", "backend", "--type", "question", "--subject", "接口字段"]);
+
+    // 发送者看自己的消息不算已读
+    let sender_view = s.json("human", &["msg", "show", "MSG-001"]);
+    assert_eq!(sender_view["data"]["message"]["status"].as_str(), Some("pending"));
+
+    // 询问类只在欠条段出现，不再在未读消息段重复一遍
+    let inbox_text = s.text("backend", &["inbox"]);
+    assert!(inbox_text.contains("等你回"), "欠条应排在最前:\n{inbox_text}");
+    assert!(inbox_text.contains("未读消息 0"), "询问类不该重复进未读段:\n{inbox_text}");
+
+    // 收件人展开正文即已读：不用再补一条 msg ack
+    let shown = s.json("backend", &["msg", "show", "MSG-001"]);
+    assert_eq!(shown["data"]["message"]["status"].as_str(), Some("acknowledged"));
+    let unread = s.json("backend", &["msg", "list", "--unread"]);
+    assert!(unread["data"]["messages"].as_array().unwrap().is_empty(), "读过后不该还挂未读: {unread}");
+
+    // 欠条不因已读而消失：仍要 reply / decline / close
+    assert!(s.text("backend", &["task", "list"]).contains("等你回"));
+
+    // 回复是答复不是待办：response 一出生就是已读，不往对方账上留永久未读
+    s.json("backend", &["msg", "reply", "MSG-001", "--body", "snake_case"]);
+    let human_unread = s.json("human", &["msg", "list", "--unread"]);
+    assert!(
+        human_unread["data"]["messages"].as_array().unwrap().is_empty(),
+        "答复不该变成永久未读: {human_unread}"
+    );
+}
+
+#[test]
+fn inbox_lists_only_actionable_unread_and_shows_humanized_notices() {
+    let s = Sandbox::new("inbox");
+    s.init("comms");
+    s.join("human", "human");
+    s.join("backend", "backend");
+
+    s.json(
+        "human",
+        &[
+            "msg", "send", "--to", "backend", "--type", "notification", "--subject", "接口冻结",
+            "--body", "本周不再改字段",
+        ],
+    );
+    s.send("human", &["--to", "backend", "--type", "question", "--subject", "要回的问题"]);
+
+    let text = s.text("backend", &["inbox"]);
+    assert!(text.contains("未读消息 1"), "未读段只剩非询问类:\n{text}");
+    assert!(
+        text.contains("MSG-001 · human · 接口冻结") && text.contains("team msg show MSG-001"),
+        "未读行要带下一步命令:\n{text}"
+    );
+    // 新事件用事件流的人话，不再显示 MESSAGE_CREATED 原始事件名
+    assert!(text.contains("新消息"), "新事件应是人话:\n{text}");
+    assert!(!text.contains("MESSAGE_CREATED"), "不该出现原始事件名:\n{text}");
+
+    // notification 类消息列出来即置已读；被收件箱念出来的通知也不再挂着
+    let unread = s.json("backend", &["msg", "list", "--unread"]);
+    let codes: Vec<&str> = unread["data"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, vec!["MSG-002"], "通知类应自动已读，询问仍待处理: {unread}");
+
+    let again = s.text("backend", &["inbox"]);
+    assert!(again.contains("新事件 0"), "看过的通知不该再挂着:\n{again}");
+    assert!(again.contains("未读消息 0"), "看过的通知消息不该再挂着:\n{again}");
+}
+
+#[test]
+fn task_chat_is_visible_to_task_people_only() {
+    let s = Sandbox::new("taskchat");
+    s.init("comms");
+    s.join("human", "human");
+    s.join("backend", "backend");
+    s.join("reviewer", "reviewer");
+    s.join("outsider", "backend");
+
+    s.json("human", &["task", "create", "联调登录接口", "--role", "backend"]);
+    s.json("backend", &["task", "claim", "TASK-001"]);
+    s.json("reviewer", &["task", "join", "TASK-001", "--role", "review"]);
+
+    // task say：挂在任务下，默认发给负责人
+    let said = s.json("reviewer", &["task", "say", "TASK-001", "接口字段按 snake_case 来"]);
+    let msg = &said["data"]["message"];
+    assert_eq!(msg["task_code"].as_str(), Some("TASK-001"));
+    assert_eq!(msg["to_name"].as_str(), Some("backend"), "默认发给负责人: {said}");
+    assert_eq!(msg["from_name"].as_str(), Some("reviewer"));
+    assert!(
+        !msg["subject"].as_str().unwrap().is_empty(),
+        "没给 subject 时拿正文首行兜底: {said}"
+    );
+
+    // 负责人直接跑 task say：默认发给创建者（human）
+    let own = s.json("backend", &["task", "say", "TASK-001", "--type", "question", "字段定了吗"]);
+    assert_eq!(own["data"]["message"]["to_name"].as_str(), Some("human"), "{own}");
+
+    // 任务内的私聊对局内人可见：human 发给 reviewer 的消息，负责人也能看到全文与整段对话
+    s.json(
+        "human",
+        &[
+            "msg", "send", "--to", "reviewer", "--task", "TASK-001", "--type", "request",
+            "--subject", "评审登录接口", "--body", "见正文",
+        ],
+    );
+    let list = s.json("backend", &["msg", "list", "--task", "TASK-001"]);
+    let subjects: Vec<&str> = list["data"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["subject"].as_str())
+        .collect();
+    assert!(subjects.contains(&"评审登录接口"), "任务相关人应能看整段对话: {list}");
+    let peek = s.json("backend", &["msg", "show", "MSG-003"]);
+    assert_eq!(peek["data"]["message"]["body"].as_str(), Some("见正文"));
+
+    // 局外人看不到：msg show 拒、msg list --task 只回自己收发的（这里为空）、task show 不出讨论段
+    let err = s.fail("outsider", &["msg", "show", "MSG-003"]);
+    assert_eq!(err["error"]["code"].as_str(), Some("PERMISSION_DENIED"));
+    let outsider_list = s.json("outsider", &["msg", "list", "--task", "TASK-001"]);
+    assert!(outsider_list["data"]["messages"].as_array().unwrap().is_empty());
+
+    let related_show = s.text("reviewer", &["task", "show", "TASK-001"]);
+    assert!(related_show.contains("讨论 3 条"), "局内人 task show 应展示讨论:\n{related_show}");
+    assert!(related_show.contains("接口字段按 snake_case 来"), "讨论段应含正文:\n{related_show}");
+    let outsider_show = s.text("outsider", &["task", "show", "TASK-001"]);
+    assert!(!outsider_show.contains("讨论"), "局外人不该看到任务讨论:\n{outsider_show}");
+    assert!(!outsider_show.contains("snake_case"), "局外人不该看到讨论正文:\n{outsider_show}");
+}

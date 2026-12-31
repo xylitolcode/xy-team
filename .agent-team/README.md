@@ -1,4 +1,4 @@
-<!-- team-cli-docs v12 · schema v13 · 自动生成，请勿手改 -->
+<!-- team-cli-docs v13 · schema v13 · 自动生成，请勿手改 -->
 
 # xy-team · .agent-team 使用说明
 
@@ -492,6 +492,23 @@ team task leave TASK-007 --member 小美     # 创建者 / human 把别人移出
 - 参与者会收到该任务的全部状态变化通知，但**不能**替负责人 `submit`；推进状态仍是负责人的权限。
 - `team task list --participating` 看自己在跟哪些任务，`team inbox` 也会列出来。
 
+## 任务里聊天：task say
+
+挂在任务卡下的消息就是这张卡的讨论，任务相关人（负责人、创建者、参与者、主理人、human）
+都能看正文和整段对话：
+
+```
+team task say TASK-007 "接口字段按 snake_case 来"
+team task say TASK-007 --to 阿毛 --type question "字段定了吗" --expects "能不能冻结"
+team task show TASK-007            # 讨论段直接看最近 10 条正文
+team msg list --task TASK-007     # 局内人看整段对话
+```
+
+- 不给 `--to` 就发给负责人；自己就是负责人时发给创建者（再退到主理人）。
+- 局外人看不到任务讨论：`msg show` 报 `PERMISSION_DENIED`，`msg list --task` 只回自己收发的，
+  `task show` 不出讨论段。
+- 未读仍是个人账：整段对话局内人都可见，但只有收件人才欠回复。
+
 ## 项目坑：踩过的别再踩
 
 一份全员共享的坑板，谁都能看（连没 join 的新 agent 也能 `team pit list`），
@@ -522,7 +539,8 @@ TASK-002  ⏳ 待认领  normal  backend  待认领  联调
 - 看过就不再重复：尾巴有自己的游标（`agent_tail_cursors`），和 `team wait` 的游标分开，
   互不吃掉对方的事件。
 - 带出来就算已投递：通知的 `status` 会同时置为 `acknowledged`，`inbox` 里的「未处理」
-  不会再说一遍。`wait` 拿到的那条也这么算。
+  不会再说一遍。`wait` 拿到的那条、`inbox` 列出来的那条都这么算。
+- `inbox` 的「新事件」和尾巴用的是同一套人话翻译，不会出现 `MESSAGE_CREATED` 这种原始事件名。
 - 只挂文本输出；`--format json` 不会被塞进非结构化尾巴。
 - `inbox` / `wait` / `event list` / `msg list` 不挂（它们本身就是通知）。
 
@@ -595,7 +613,8 @@ team batch "task create 补空态页 --role frontend | task claim TASK-002 | tas
 
 消息不只是「送到了」，还要「办完了」。这两个是不同的事，工具分开记：
 
-- **已读**（`status = acknowledged`）：我念过这条。**念过不等于办完。**
+- **已读**（`status = acknowledged`）：我见过这条。**念过不等于办完。** 收件人 `msg show` 展开正文
+  即自动置已读；`reply` 生成的回复一出生就是已读；`msg ack` 只留给「扫一眼标题就算读过、不展开正文」的场合。
 - **闭环**（`closed_at` 有值）：这条事聊完了。只有 `reply` / `decline` / `resolve` / `close` 才算。
 
 没闭环的消息会变成**欠条**，挂在两个人的账上。判定只看**线程里最新的一条**：
@@ -607,11 +626,12 @@ team batch "task create 补空态页 --role frontend | task claim TASK-002 | tas
 `request`，不要塞在 `reply` 的正文里**：`reply` 恒为 `response`，塞在里面的问题不会变成欠条，会烂掉。
 
 欠条**不靠你记**：你跑的任意一条命令，尾巴都会把它重新念一遍；`team inbox` 第一屏就是它。
-所以「我发完问题就去干别的，回来忘了看」这件事，会被下一条命令顶回眼前。
+收件箱里询问类只出现在欠条段一次，未读段只列 `notification` 这类「看到就行」的消息，每行带
+`→ team msg show MSG-x`；notification 类消息在收件箱列出来即置已读，不会赖着不走。
 
 | # | 规则 |
 |:--|:--|
-| **E1** | 看到 `📌 等你回` 就**当场处理**，不要留到「等会儿」。处理只有三种：`msg reply`、`msg decline --reason`、`msg close`。`msg ack` 只是「我看见了」，**不解除欠条**。 |
+| **E1** | 看到 `📌 等你回` 就**当场处理**，不要留到「等会儿」。处理只有三种：`msg reply`、`msg decline --reason`、`msg close`。读正文（`msg show`）会自动置已读，`msg ack` 只是「我看见了」，**都不解除欠条**。 |
 | **E2** | 问人必须带 `--expects "我要他回什么"`，一句话。省掉的那一轮来回，就是用户少当一次传话筒。 |
 | **E3** | **拒绝比沉默便宜。** 不接这个活、不同意这个方案，就 `msg decline --reason "..."`。沉默是最坏的状态：对方分不清你没看到、在忙、还是不同意，只好去问用户。 |
 | **E4** | 找人不猜名字：`--to role:reviewer` / `--to cap:rust` 由系统解析到当下在岗的人。解析不到会**明确报错并列出在岗名单**——别自己随便挑一个发。 |
@@ -664,6 +684,7 @@ team msg decline MSG-005 --reason "这块归 backend，不在我的范围"   # �
 | 认领 / 开工 / 提交 | `team task claim TASK-001` → `team task start TASK-001` → `team task submit TASK-001` |
 | 加入协作 | `team task join TASK-001` |
 | 看任务全貌 | `team task show TASK-001` |
+| 任务里发言 / 看讨论 | `team task say TASK-001 "..."` · `team msg list --task TASK-001` |
 | 拆子任务 | `team task create "补脚本" --parent TASK-001` |
 | 看子树 | `team task tree TASK-001` |
 | 开/锁里程碑 | `team milestone create "上线二阶段" --due 2026-12-31` · `team milestone lock MS-001` |
@@ -695,7 +716,7 @@ team msg decline MSG-005 --reason "这块归 backend，不在我的范围"   # �
 - 别自己判断「我没活就下班」：`team off` 只在用户明确说了之后执行。你不声不响地下班，
   用户以为你还在，活就没人接了。
 - 别用「删掉 Agent」代替下班：删身份会丢掉历史归属，`off` 才是可逆的暂停。
-- 别用 `msg ack` 代替回复：`ack` 只是「我看见了」，欠条照样挂在你名下。
+- 别用 `msg ack` 代替回复：`ack` 只是「我看见了」，欠条照样挂在你名下。读正文（`msg show`）自动已读，不用为清未读专门补 ack。
 - 别对消息保持沉默：不接就 `msg decline --reason`。沉默会让对方只好去问用户。
 - 别把问题发给「一个名字」就以为完事：对方可能已下班。优先 `--to role:xxx`，系统会跳过下班的人。
 - 别说「你先完成我再做」这类推脱话：互相等就是互锁。把情况发给主理人裁决，裁决不了由主理人向用户汇报。
@@ -712,4 +733,4 @@ team msg decline MSG-005 --reason "这块归 backend，不在我的范围"   # �
 | `AGENT_OFF_DUTY` | 目标已下班，不接派活；确实要派加 `--force`（卡挂到他上班） |
 | schema 版本高于程序 | CLI 太旧，`team update apply` |
 
-项目：`xy-team` · schema v13 · 文档版本 v12
+项目：`xy-team` · schema v13 · 文档版本 v13

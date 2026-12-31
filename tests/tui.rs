@@ -197,27 +197,33 @@ fn tui_does_not_consume_pending_notifications() {
     let s = Sandbox::new("notify");
     seed(&s);
 
-    // backend 有未读消息和待处理通知
-    let before = s.json("backend", &["inbox"]);
-    let unread_before = before["data"]["messages"].as_array().unwrap().len();
-    assert!(unread_before > 0, "种子数据应留下一条未读消息");
+    // 先把种子阶段产生的通知过一遍收件箱（新口径：inbox 列出来即算投递）
+    let _ = s.json("backend", &["inbox"]);
 
-    let _ = s.raw(&["tui"]);
-
-    // tui 之后，backend 收到的东西一条都不能少
-    let after = s.json("backend", &["inbox"]);
-    assert_eq!(
-        unread_before,
-        after["data"]["messages"].as_array().unwrap().len(),
-        "tui 不该替 Agent 吃掉未读消息"
+    // 再制造一条待投递给 backend 的消息：它同时留下未读消息和一条 pending 通知
+    s.json(
+        "human",
+        &[
+            "msg", "send", "--to", "backend", "--type", "question", "--subject", "tui 测一下",
+            "--body", "别被看一眼吃掉",
+        ],
     );
 
-    // 通知也一条都不能少：inbox 的 notifications 只取 status='pending'
-    let notices_before = before["data"]["notifications"].as_array().unwrap().len();
-    let notices_after = after["data"]["notifications"].as_array().unwrap().len();
+    // 跑 tui（无 TTY 会在入口就退出，但数据加载已经走过一遍读路径）
+    let _ = s.raw(&["tui"]);
+
+    // tui 是观察者：它跑完，backend 的未读消息和待投递通知一条都不能少
+    let after = s.json("backend", &["inbox"]);
+    let unread = after["data"]["messages"].as_array().unwrap();
+    assert!(
+        unread.iter().any(|m| m["subject"] == "tui 测一下"),
+        "tui 不该替 Agent 吃掉未读消息: {after}"
+    );
+    assert_eq!(unread.len(), 2, "两条待回的问话都该还在: {after}");
     assert_eq!(
-        notices_before, notices_after,
-        "tui 不该把通知标记成已读"
+        after["data"]["notifications"].as_array().unwrap().len(),
+        1,
+        "tui 不该把通知标记成已读，新通知仍应 pending: {after}"
     );
 }
 

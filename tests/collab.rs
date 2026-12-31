@@ -300,7 +300,8 @@ fn msg_show_prints_the_whole_body() {
 
     let v = s.json("bob", &["msg", "show", "MSG-001"]);
     assert_eq!(v["data"]["message"]["body"].as_str().unwrap(), body);
-    assert_eq!(v["data"]["message"]["status"].as_str().unwrap(), "pending");
+    // 读即已读：收件人展开正文就自动置 acknowledged，不用再补一条 msg ack
+    assert_eq!(v["data"]["message"]["status"].as_str().unwrap(), "acknowledged");
 
     // 私信是私信：会话之外的人看不到正文
     let (_, err) = s.fail("carol", &["msg", "show", "MSG-001"]);

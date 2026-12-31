@@ -50,12 +50,10 @@ impl OpenThread {
     }
 }
 
-/// 会产生欠条的消息类型：被提问、被交办、被要求审查、被拦住了。
+/// 欠条只看询问类消息：被提问、被交办、被要求审查、被拦住了。
 ///
 /// `response` / `notification` 不产生欠条 —— 别人回你一句「我倾向 B」，你不欠他什么。
 /// 否则每一轮闲聊都会留一条永远挂着、谁也不欠的账，欠条就变成了噪音。
-const ASK_TYPES: &[&str] = &["request", "question", "blocker", "review", "handoff"];
-
 struct ThreadRow {
     code: String,
     root: String,
@@ -125,7 +123,7 @@ pub fn open_threads(conn: &Connection, actor: &Agent) -> Result<Vec<OpenThread>>
             Some(last) => last,
             None => continue,
         };
-        if !ASK_TYPES.contains(&anchor.msg_type.as_str()) {
+        if !messages::needs_reply(&anchor.msg_type) {
             continue;
         }
         let role = if anchor.to == actor.id { "owed" } else { "waiting" };
@@ -247,7 +245,7 @@ pub fn open_threads_all(conn: &Connection) -> Result<Vec<GlobalThread>> {
             Some(last) => last,
             None => continue,
         };
-        if !ASK_TYPES.contains(&anchor.2.as_str()) {
+        if !messages::needs_reply(&anchor.2) {
             continue;
         }
         let count: i64 = conn
@@ -333,7 +331,9 @@ fn collect_notices(
     limit: i64,
 ) -> Result<Vec<Notice>> {
     let mut sql = String::from(
-        "SELECT e.id, e.type, e.entity_id, e.created_at
+        "SELECT e.id, e.type, e.actor,
+                (SELECT name FROM agents WHERE agents.id = e.actor) AS actor_name,
+                e.entity_type, e.entity_id, e.payload, e.created_at
          FROM notifications n JOIN events e ON e.id = n.event_id
          WHERE n.recipient = ?1",
     );
@@ -347,13 +347,13 @@ fn collect_notices(
     let mut out = Vec::new();
     match status {
         Some(s) => {
-            let rows = stmt.query_map(params![actor.id, s, limit], notice_row)?;
+            let rows = stmt.query_map(params![actor.id, s, limit], |row| notice_row(conn, row))?;
             for row in rows {
                 out.push(row?);
             }
         }
         None => {
-            let rows = stmt.query_map(params![actor.id, limit], notice_row)?;
+            let rows = stmt.query_map(params![actor.id, limit], |row| notice_row(conn, row))?;
             for row in rows {
                 out.push(row?);
             }
@@ -362,14 +362,26 @@ fn collect_notices(
     Ok(out)
 }
 
-fn notice_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Notice> {
-    let event_type: String = row.get(1)?;
+/// 通知摘要直接复用事件流的「人话」翻译：`MESSAGE_CREATED · 3s 前` 这种原始事件名
+/// 对 Agent 没有信息量，还和别处的说法对不上。
+fn notice_row(conn: &Connection, row: &rusqlite::Row<'_>) -> rusqlite::Result<Notice> {
+    let raw: String = row.get(6)?;
+    let event = crate::wait::Event {
+        id: row.get(0)?,
+        event_type: row.get(1)?,
+        actor: row.get(2)?,
+        actor_name: row.get(3)?,
+        entity_type: row.get(4)?,
+        entity_id: row.get(5)?,
+        payload: serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null),
+        created_at: row.get(7)?,
+    };
     Ok(Notice {
-        event_id: row.get(0)?,
-        summary: format!("{event_type} · {}", ago(row.get::<_, i64>(3)?)),
-        event_type,
-        entity_id: row.get(2)?,
-        created_at: row.get(3)?,
+        event_id: event.id,
+        event_type: event.event_type.clone(),
+        entity_id: event.entity_id.clone(),
+        created_at: event.created_at,
+        summary: crate::wait::describe(conn, &event),
     })
 }
 

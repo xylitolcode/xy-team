@@ -108,35 +108,115 @@ pub fn get(conn: &Connection, reference: &str) -> Result<Message> {
         .ok_or_else(|| AppError::new(ErrorCode::MessageNotFound, format!("消息 {reference} 不存在")))
 }
 
+/// 会产生欠条、需要收件人回应的消息类型。
+pub fn needs_reply(msg_type: &str) -> bool {
+    matches!(msg_type, "request" | "question" | "blocker" | "review" | "handoff")
+}
+
+/// 任务相关人：负责人、创建者、参与者、主理人、human。
+///
+/// 挂在 task 下的消息视为任务讨论，这些人可看正文、可看整段对话；不在其中的人
+/// 仍按私信处理。
+pub fn task_related(conn: &Connection, actor: &Agent, task_id: &str) -> Result<bool> {
+    if crate::steward::is_human(actor) {
+        return Ok(true);
+    }
+    if crate::steward::steward_id(conn)?.as_deref() == Some(actor.id.as_str()) {
+        return Ok(true);
+    }
+    let row: Option<(Option<String>, String)> = conn
+        .query_row(
+            "SELECT assignee, created_by FROM tasks WHERE id = ?1",
+            params![task_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((assignee, created_by)) = row else {
+        return Ok(false);
+    };
+    if assignee.as_deref() == Some(actor.id.as_str()) || created_by == actor.id {
+        return Ok(true);
+    }
+    let joined: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM task_participants WHERE task_id = ?1 AND agent_id = ?2",
+        params![task_id, actor.id],
+        |r| r.get(0),
+    )?;
+    Ok(joined > 0)
+}
+
+/// 这条消息挂在任务下、且 actor 是该任务的局内人 → 可看正文。
+pub fn can_view_task_chat(conn: &Connection, actor: &Agent, msg: &Message) -> Result<bool> {
+    match &msg.task_id {
+        Some(task_id) => task_related(conn, actor, task_id),
+        None => Ok(false),
+    }
+}
+
+/// 某个任务下的全部消息（任务讨论），按时间正序，最多 limit 条（取最近的）。
+pub fn for_task(conn: &Connection, task_id: &str, limit: i64) -> Result<Vec<Message>> {
+    let sql = format!(
+        "SELECT {COLS} FROM messages m WHERE m.task_id = ?1
+         ORDER BY m.created_at DESC, m.code DESC LIMIT ?2"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt
+        .query_map(params![task_id, limit], from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.reverse();
+    Ok(rows)
+}
+
 pub fn list(
     conn: &Connection,
     actor: &Agent,
     unread_only: bool,
     task_ref: Option<&str>,
 ) -> Result<Vec<Message>> {
-    let mut sql = format!(
-        "SELECT {COLS} FROM messages m
-         WHERE (m.to_agent = ?1 OR m.from_agent = ?1)"
-    );
-    if unread_only {
-        sql.push_str(" AND m.to_agent = ?1 AND m.status = 'pending'");
+    let task_id: Option<String> = match task_ref {
+        Some(reference) => conn
+            .query_row(
+                "SELECT id FROM tasks WHERE code = ?1 OR id = ?1",
+                params![reference],
+                |row| row.get(0),
+            )
+            .optional()?,
+        None => None,
+    };
+    if task_ref.is_some() && task_id.is_none() {
+        return Ok(Vec::new());
     }
-    if task_ref.is_some() {
-        sql.push_str(" AND m.task_id = (SELECT id FROM tasks WHERE code = ?2 OR id = ?2)");
+    // 任务讨论：任务相关人看这张卡下的整段对话；其他人仍只看自己收发的。
+    // 未读是我的个人账，不因为“能看到整段”就变成全房间未读。
+    let room = match (&task_id, unread_only) {
+        (Some(id), false) => task_related(conn, actor, id)?,
+        _ => false,
+    };
+
+    let mut sql = format!("SELECT {COLS} FROM messages m WHERE ");
+    let mut binds: Vec<String> = Vec::new();
+    if room {
+        sql.push_str("m.task_id = ?");
+        binds.push(task_id.unwrap_or_default());
+    } else {
+        sql.push_str("(m.to_agent = ? OR m.from_agent = ?)");
+        binds.push(actor.id.clone());
+        binds.push(actor.id.clone());
+        if unread_only {
+            sql.push_str(" AND m.to_agent = ? AND m.status = 'pending'");
+            binds.push(actor.id.clone());
+        }
+        if let Some(id) = &task_id {
+            sql.push_str(" AND m.task_id = ?");
+            binds.push(id.clone());
+        }
     }
     sql.push_str(" ORDER BY m.created_at DESC, m.code DESC");
 
     let mut stmt = conn.prepare(&sql)?;
-    let rows = match task_ref {
-        Some(t) => {
-            let rows = stmt.query_map(params![actor.id, t], from_row)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        }
-        None => {
-            let rows = stmt.query_map(params![actor.id], from_row)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        }
-    };
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(binds.iter()), from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
 
@@ -377,12 +457,14 @@ pub fn reply(
     let now = now_ts();
     // 线程根：原消息自己有根就跟着，没有就说明它是根
     let root_id = original.root_id.clone().or_else(|| Some(original.id.clone()));
+    // 回复是「答复」不是「待办」：一出生就算已读，不再在对方账上留一条永远清不掉的未读。
+    // 欠条本来就只认询问类消息，response 不产生欠条；未读清单也不该被答复刷屏。
     tx.execute(
         "INSERT INTO messages (id, code, from_agent, to_agent, task_id, type, subject, body, status,
-                               parent_id, created_at, verdict, root_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'response', ?6, ?7, 'pending', ?8, ?9, ?10, ?11)",
+                               parent_id, created_at, replied_at, verdict, root_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'response', ?6, ?7, 'acknowledged', ?8, ?9, ?10, ?11, ?12)",
         params![id, code, actor.id, target, original.task_id, original.subject, body,
-                original.id, now, verdict, root_id],
+                original.id, now, now, verdict, root_id],
     )?;
     // 回复即已读：原消息还挂着 pending 的话就地置为 acknowledged，别让「我回了它还显示未读」
     tx.execute(

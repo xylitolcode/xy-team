@@ -331,7 +331,7 @@ pub enum MsgCmd {
         #[arg(long)]
         task: Option<String>,
     },
-    /// 查看单条消息全文（正文、关联任务、状态）
+    /// 查看单条消息全文（正文、关联任务、状态）。收件人读正文自动标为已读
     Show { msg: String },
     /// 回复某条消息
     Reply {
@@ -352,7 +352,7 @@ pub enum MsgCmd {
     },
     /// 结案：这事聊完了，别再挂着。会话双方都能关
     Close { msg: String },
-    /// 确认收到
+    /// 确认收到（不展开正文、只扫标题就算读过时用；不解除欠条）
     Ack { msg: String },
     /// 标记已解决
     Resolve { msg: String },
@@ -499,6 +499,23 @@ pub enum TaskCmd {
         /// 备注正文（200 字以内）；不给则从 stdin 读
         #[arg(long)]
         body: Option<String>,
+    },
+    /// 在任务里发一条讨论消息（挂在卡片下，任务相关人都能看到；默认发给负责人）
+    Say {
+        task: String,
+        /// 消息正文；不给则从 stdin 读
+        body: Option<String>,
+        /// 发给谁；不给就发给负责人（自己就是负责人时发给创建者 / 主理人）
+        #[arg(long)]
+        to: Option<String>,
+        /// 消息类型，默认 request
+        #[arg(long = "type", default_value = "request")]
+        msg_type: String,
+        #[arg(long, default_value = "")]
+        subject: String,
+        /// 一句话说明「我要你回什么」。问人的时候务必带上，省一轮来回
+        #[arg(long)]
+        expects: Option<String>,
     },
     /// 修改任务内容：必须写理由（--reason），版本号 +1，旧版本自动留快照
     Update {
